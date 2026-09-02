@@ -1,0 +1,59 @@
+{
+    "id": "05badc1e-58ad-4ce6-a0fd-f921f0b91c56",
+    "started_at": "2026-08-31T13:50:32.429663",
+    "updated_at": "2026-08-31T18:07:41.859411Z",
+    "finished_at": null,
+    "n_total_trials": 89,
+    "stats": {
+        "n_completed_trials": 16,
+        "n_errored_trials": 2,
+        "n_running_trials": 2,
+        "n_pending_trials": 71,
+        "n_cancelled_trials": 4,
+        "n_retries": 0,
+        "evals": {
+            "oracle__terminal-bench/terminal-bench-2-1": {
+                "n_trials": 14,
+                "n_errors": 2,
+                "metrics": [
+                    {
+                        "mean": 0.8125
+                    }
+                ],
+                "pass_at_k": {},
+                "reward_stats": {
+                    "reward": {
+                        "1.0": [
+                            "kv-store-grpc__q3M9E8q",
+                            "write-compressor__wxduSHF",
+                            "pypi-server__nzdWBmu",
+                            "schemelike-metacircular-eval__VgdDHq6",
+                            "dna-assembly__Dy82APL",
+                            "openssl-selfsigned-cert__AM2xKFw",
+                            "torch-tensor-parallelism__g9pQsNk",
+                            "log-summary-date-ranges__Y3fzaCW",
+                            "model-extraction-relu-logits__tWwUhY7",
+                            "torch-pipeline-parallelism__4fnQfku",
+                            "regex-log__R49VaEz",
+                            "path-tracing__TPBpePp",
+                            "llm-inference-batching-scheduler__qDZMtcw"
+                        ],
+                        "0.0": [
+                            "qemu-alpine-ssh__sD3QG6r"
+                        ]
+                    }
+                },
+                "exception_stats": {
+                    "CancelledError": [
+                        "regex-chess__mWknnxR",
+                        "pytorch-model-recovery__7zcufRY"
+                    ]
+                }
+            }
+        },
+        "n_input_tokens": null,
+        "n_cache_tokens": null,
+        "n_output_tokens": null,
+        "cost_usd": null
+    }
+}

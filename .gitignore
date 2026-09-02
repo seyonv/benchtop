@@ -1,0 +1,9 @@
+# Run output. Every `tbrun run` writes a new dated directory here.
+/jobs/
+
+# tbtui build artifacts. `tbrun start` rebuilds these on demand.
+/tbtui/target/
+
+__pycache__/
+*.pyc
+.pytest_cache/

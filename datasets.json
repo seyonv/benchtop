@@ -1,0 +1,91 @@
+{
+  "_comment": [
+    "The benchmarks tbrun offers by name. Shared by tbrun.py and tbtui so the",
+    "menu and the full-screen UI can never disagree about what exists.",
+    "",
+    "This list is a starting point, not a limit: both tools let you type any",
+    "Harbor dataset name. Browse the rest at https://hub.harborframework.com",
+    "/datasets, or read the registry directly:",
+    "  https://raw.githubusercontent.com/laude-institute/harbor/main/registry.json",
+    "",
+    "`tasks` is a hint used only to size a benchmark you have not downloaded",
+    "yet. Once it is in the cache the real count is scanned from disk."
+  ],
+  "datasets": [
+    {
+      "name": "terminal-bench/terminal-bench-2-1",
+      "tasks": 89,
+      "what": "general terminal work - compile, debug, configure, exploit. The default."
+    },
+    {
+      "name": "humanevalfix",
+      "tasks": 164,
+      "what": "repair a subtly broken Python function until check() passes. Tiny containers, the cheapest real signal there is."
+    },
+    {
+      "name": "gso",
+      "tasks": 102,
+      "what": "make real Python repos faster - llama-cpp-python, HF datasets. Scored on measured speedup, so refactoring gets a number."
+    },
+    {
+      "name": "algotune",
+      "tasks": 154,
+      "what": "rewrite a reference algorithm to run faster. Speedup-scored, like gso but self-contained."
+    },
+    {
+      "name": "gabeorlanski/slopcodebench",
+      "tasks": 36,
+      "what": "implement a spec, then extend your own code as it changes. Measures structural erosion across checkpoints."
+    },
+    {
+      "name": "featurebench-lite",
+      "tasks": 30,
+      "what": "implement a feature in a real Python repo (astropy, transformers). Small enough to run whole."
+    },
+    {
+      "name": "bigcodebench-hard-complete",
+      "tasks": 145,
+      "what": "hard Python function writing against real libraries, reward-verified."
+    },
+    {
+      "name": "evoeval",
+      "tasks": 100,
+      "what": "HumanEval mutated until it is genuinely hard. Pure Python authoring."
+    },
+    {
+      "name": "swesmith",
+      "tasks": 100,
+      "what": "synthetic multi-file Python breakages. SWE-bench shaped, much cheaper."
+    },
+    {
+      "name": "quixbugs",
+      "tasks": 80,
+      "what": "one-line defect repair. 40 Python, 40 Java - filter with -i 'quixbugs-python-*'."
+    },
+    {
+      "name": "aider-polyglot",
+      "tasks": 225,
+      "what": "Exercism-style editing across languages. 34 Python - filter with -i 'polyglot_python*'."
+    },
+    {
+      "name": "swtbench-verified",
+      "tasks": 433,
+      "what": "SWE-bench inverted: write the tests that reproduce the issue."
+    },
+    {
+      "name": "swebench_multilingual",
+      "tasks": 300,
+      "what": "SWE-bench beyond Python - Java, Go, Rust, JS. Same shape, different ecosystems."
+    },
+    {
+      "name": "swebenchpro",
+      "tasks": 731,
+      "what": "SWE-bench Pro - longer, multi-file, multi-language issues chosen to be harder than Verified."
+    },
+    {
+      "name": "swebench-verified",
+      "tasks": 500,
+      "what": "the canonical Python repo bug-fix set - django, sympy, sphinx. Its images are amd64; on Apple silicon see `tbrun native`. Expensive; cap it with -l."
+    }
+  ]
+}

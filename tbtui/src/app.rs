@@ -1,0 +1,955 @@
+//! App state and key handling. Rendering lives in ui.rs, IO in data.rs.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::data::{
+    self, AuthSnapshot, Check, DatasetInfo, HarnessInfo, JobRow, ModelChoice, RunSpec,
+    RunningJob, TaskFiles, TaskMeta,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DetailTab {
+    Describe,
+    Tests,
+    Solution,
+    Env,
+}
+
+pub const DETAIL_TABS: [DetailTab; 4] = [
+    DetailTab::Describe,
+    DetailTab::Tests,
+    DetailTab::Solution,
+    DetailTab::Env,
+];
+
+impl DetailTab {
+    pub fn title(self) -> &'static str {
+        match self {
+            DetailTab::Describe => "describe",
+            DetailTab::Tests => "tests",
+            DetailTab::Solution => "solution",
+            DetailTab::Env => "env",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum View {
+    Tasks,
+    Jobs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Overlay {
+    None,
+    Dataset,
+    DatasetCustom,
+    Harness,
+    HarnessCustom,
+    Model,
+    ModelCustom,
+    Confirm,
+    Log,
+    Files,
+    Help,
+}
+
+pub struct Pending {
+    pub task: Option<String>, // None = whole dataset
+    pub harness: Option<HarnessInfo>,
+    pub model: Option<String>,
+    pub n_concurrent: u32,
+}
+
+pub const CONCURRENCY_STEPS: [u32; 4] = [1, 2, 4, 8];
+
+/// What the download thread sends back: the dataset it fetched, plus
+/// whatever `tbrun native` said about the images it retargeted.
+type DownloadResult = Result<(String, Option<String>), String>;
+
+pub struct App {
+    pub dataset: String,
+    /// Rows for the benchmark picker; rebuilt whenever it opens.
+    pub datasets: Vec<DatasetInfo>,
+    /// Name of the dataset currently being fetched, if any.
+    pub downloading: Option<String>,
+    download_rx: Option<mpsc::Receiver<DownloadResult>>,
+    pub jobs_dir: PathBuf,
+    pub tbrun_py: Option<PathBuf>,
+
+    pub tasks: Vec<TaskMeta>,
+    pub harnesses: Vec<HarnessInfo>,
+    pub models: Vec<ModelChoice>,
+    /// Local Ollama models: None = daemon not detected, Some([]) = none pulled.
+    pub ollama: Option<Vec<ModelChoice>>,
+    ollama_rx: Option<mpsc::Receiver<Option<Vec<ModelChoice>>>>,
+    /// Credentials snapshot; refreshed when the model picker or confirm opens.
+    pub auth: AuthSnapshot,
+
+    pub view: View,
+    pub overlay: Overlay,
+    pub should_quit: bool,
+
+    // tasks view
+    pub task_sel: usize, // index into visible_tasks() rows (0 = ALL TASKS)
+    pub filter: String,
+    pub filter_mode: bool,
+    pub detail_tab: DetailTab,
+    pub detail_scroll: u16,
+    files_cache: HashMap<String, TaskFiles>,
+
+    // file browser overlay
+    pub file_sel: usize,
+    pub file_scroll: u16,
+    file_content_cache: HashMap<String, String>,
+
+    // jobs view
+    pub jobs: Vec<JobRow>,
+    pub job_sel: usize,
+    pub report_cache: HashMap<String, (SystemTime, String)>,
+
+    // wizard
+    pub pending: Pending,
+    pub picker_sel: usize,
+    pub input: String,
+    pub checks: Option<Vec<Check>>,
+    pub checks_rx: Option<mpsc::Receiver<Vec<Check>>>,
+
+    // running processes
+    pub running: Vec<RunningJob>,
+    pub view_proc: Option<Child>,
+    pub view_log: Option<PathBuf>,
+    pub view_url: Option<String>,
+    pub view_open_pending: bool,
+
+    // log overlay
+    pub log_target: Option<PathBuf>,
+    pub log_scroll: usize,
+    pub log_follow: bool,
+
+    pub status: String,
+    pub status_at: Instant,
+    last_jobs_refresh: Instant,
+}
+
+impl App {
+    pub fn new(dataset: String, jobs_dir: PathBuf, tbrun_py: Option<PathBuf>) -> Self {
+        let tasks = data::scan_tasks(&dataset);
+        let harnesses = data::harness_list();
+        let models = data::model_list();
+        let mut app = App {
+            dataset,
+            datasets: Vec::new(),
+            downloading: None,
+            download_rx: None,
+            jobs_dir,
+            tbrun_py,
+            tasks,
+            harnesses,
+            models,
+            ollama: None,
+            ollama_rx: None,
+            auth: AuthSnapshot::default(),
+            view: View::Tasks,
+            overlay: Overlay::None,
+            should_quit: false,
+            task_sel: 1, // start on the first real task, not ALL TASKS
+            filter: String::new(),
+            filter_mode: false,
+            detail_tab: DetailTab::Describe,
+            detail_scroll: 0,
+            files_cache: HashMap::new(),
+            file_sel: 0,
+            file_scroll: 0,
+            file_content_cache: HashMap::new(),
+            jobs: Vec::new(),
+            job_sel: 0,
+            report_cache: HashMap::new(),
+            pending: Pending {
+                task: None,
+                harness: None,
+                model: None,
+                n_concurrent: 1,
+            },
+            picker_sel: 0,
+            input: String::new(),
+            checks: None,
+            checks_rx: None,
+            running: Vec::new(),
+            view_proc: None,
+            view_log: None,
+            view_url: None,
+            view_open_pending: false,
+            log_target: None,
+            log_scroll: 0,
+            log_follow: true,
+            status: String::new(),
+            status_at: Instant::now(),
+            last_jobs_refresh: Instant::now() - Duration::from_secs(60),
+        };
+        if app.tasks.is_empty() {
+            app.task_sel = 0;
+        }
+        app.refresh_jobs();
+        app.probe_ollama();
+        app
+    }
+
+    /// Ask the local Ollama daemon what models it has, off the UI thread.
+    /// Re-fired on every model-picker open so a fresh `ollama pull` shows up.
+    fn probe_ollama(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        self.ollama_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(data::ollama_models());
+        });
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_at = Instant::now();
+    }
+
+    // ------------------------------------------------------------- task list
+
+    /// Indices into self.tasks that pass the filter. Row 0 of the visible
+    /// list is the synthetic ALL TASKS entry; rows 1.. map to these.
+    pub fn filtered_tasks(&self) -> Vec<usize> {
+        let needle = self.filter.to_lowercase();
+        self.tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                needle.is_empty()
+                    || t.name.to_lowercase().contains(&needle)
+                    || t.category.to_lowercase().contains(&needle)
+                    || t.difficulty.to_lowercase().contains(&needle)
+                    || t.tags.iter().any(|tag| tag.to_lowercase().contains(&needle))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn visible_rows(&self) -> usize {
+        self.filtered_tasks().len() + 1 // + ALL TASKS
+    }
+
+    pub fn selected_task(&self) -> Option<&TaskMeta> {
+        if self.task_sel == 0 {
+            return None; // ALL TASKS
+        }
+        let filtered = self.filtered_tasks();
+        filtered.get(self.task_sel - 1).map(|&i| &self.tasks[i])
+    }
+
+    // ------------------------------------------------------------------ jobs
+
+    pub fn refresh_jobs(&mut self) {
+        let running_names: Vec<String> =
+            self.running.iter().map(|r| r.job_name.clone()).collect();
+        self.jobs = data::scan_jobs(&self.jobs_dir, &running_names);
+        if self.job_sel >= self.jobs.len() {
+            self.job_sel = self.jobs.len().saturating_sub(1);
+        }
+        self.last_jobs_refresh = Instant::now();
+    }
+
+    /// Decoded report for the selected job, via `tbrun report` so the scoring
+    /// explanation stays in one place. Cached on result.json mtime.
+    pub fn report_for(&mut self, idx: usize) -> String {
+        let Some(job) = self.jobs.get(idx) else {
+            return String::new();
+        };
+        let result = job.dir.join("result.json");
+        let Ok(meta) = std::fs::metadata(&result) else {
+            return "  no result.json yet - harbor is still setting up.\n\
+                    \n  press l to tail the live log."
+                .into();
+        };
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if let Some((t, text)) = self.report_cache.get(&job.name) {
+            if *t == mtime {
+                return text.clone();
+            }
+        }
+        let text = match &self.tbrun_py {
+            Some(py) => std::process::Command::new("python3")
+                .arg(py)
+                .arg("report")
+                .arg(&job.dir)
+                .output()
+                .map(|o| {
+                    let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+                    if s.trim().is_empty() {
+                        s = String::from_utf8_lossy(&o.stderr).into_owned();
+                    }
+                    s
+                })
+                .unwrap_or_else(|e| format!("could not run tbrun report: {e}")),
+            None => "tbrun.py not found - raw result.json exists but the \
+                     decoder is unavailable"
+                .into(),
+        };
+        let name = job.name.clone();
+        self.report_cache.insert(name, (mtime, text.clone()));
+        text
+    }
+
+    pub fn log_path_for_selected_job(&self) -> Option<PathBuf> {
+        let job = self.jobs.get(self.job_sel)?;
+        let p = self.jobs_dir.join(".logs").join(format!("{}.log", job.name));
+        p.exists().then_some(p)
+    }
+
+    // ------------------------------------------------------------------ tick
+
+    pub fn on_tick(&mut self) {
+        // Reap finished harbor runs.
+        let mut finished: Vec<String> = Vec::new();
+        self.running.retain_mut(|r| match r.child.try_wait() {
+            Ok(Some(_)) => {
+                finished.push(r.job_name.clone());
+                false
+            }
+            _ => true,
+        });
+        for name in finished {
+            self.set_status(format!("job {name} finished"));
+            self.refresh_jobs();
+        }
+        if self.last_jobs_refresh.elapsed() > Duration::from_secs(2)
+            && (self.view == View::Jobs || !self.running.is_empty())
+        {
+            self.refresh_jobs();
+        }
+        // A dataset download finishing in the background.
+        if let Some(rx) = &self.download_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.download_rx = None;
+                self.downloading = None;
+                match result {
+                    Ok((name, note)) => {
+                        self.datasets = data::dataset_list(self.tbrun_py.as_deref());
+                        self.switch_dataset(&name);
+                        if let Some(note) = note {
+                            self.set_status(note);
+                        }
+                    }
+                    Err(msg) => self.set_status(msg),
+                }
+            }
+        }
+        // Ollama probe results arriving from the background thread.
+        if let Some(rx) = &self.ollama_rx {
+            if let Ok(found) = rx.try_recv() {
+                self.ollama = found;
+                self.ollama_rx = None;
+                // The row count may have changed under an open picker.
+                if self.overlay == Overlay::Model {
+                    self.picker_sel = self.picker_sel.min(self.visible_models().len());
+                }
+            }
+        }
+        // Preflight results arriving from the background thread.
+        if let Some(rx) = &self.checks_rx {
+            if let Ok(checks) = rx.try_recv() {
+                self.checks = Some(checks);
+                self.checks_rx = None;
+            }
+        }
+        // harbor view URL discovery -> open browser once.
+        if self.view_open_pending {
+            if let Some(log) = &self.view_log {
+                if let Some(url) = data::find_view_url(log) {
+                    data::open_in_browser(&url);
+                    self.set_status(format!("harbor view: {url}"));
+                    self.view_url = Some(url);
+                    self.view_open_pending = false;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ keys
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return;
+        }
+        match self.overlay {
+            Overlay::None => self.on_key_main(key),
+            Overlay::Dataset => self.on_key_dataset(key),
+            Overlay::DatasetCustom => self.on_key_dataset_custom(key),
+            Overlay::Harness => self.on_key_harness(key),
+            Overlay::HarnessCustom | Overlay::ModelCustom => self.on_key_text_input(key),
+            Overlay::Model => self.on_key_model(key),
+            Overlay::Confirm => self.on_key_confirm(key),
+            Overlay::Log => self.on_key_log(key),
+            Overlay::Files => self.on_key_files(key),
+            Overlay::Help => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter => {
+                    self.overlay = Overlay::None
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn on_key_main(&mut self, key: KeyEvent) {
+        if self.filter_mode {
+            match key.code {
+                KeyCode::Esc => {
+                    self.filter.clear();
+                    self.filter_mode = false;
+                    self.clamp_task_sel();
+                }
+                KeyCode::Enter => self.filter_mode = false,
+                KeyCode::Backspace => {
+                    self.filter.pop();
+                    self.clamp_task_sel();
+                }
+                KeyCode::Char(c) => {
+                    self.filter.push(c);
+                    self.clamp_task_sel();
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
+            KeyCode::Char('?') => self.overlay = Overlay::Help,
+            KeyCode::Tab => {
+                self.view = match self.view {
+                    View::Tasks => {
+                        self.refresh_jobs();
+                        View::Jobs
+                    }
+                    View::Jobs => View::Tasks,
+                }
+            }
+            _ => match self.view {
+                View::Tasks => self.on_key_tasks(key),
+                View::Jobs => self.on_key_jobs(key),
+            },
+        }
+    }
+
+    fn clamp_task_sel(&mut self) {
+        let rows = self.visible_rows();
+        if self.task_sel >= rows {
+            self.task_sel = rows.saturating_sub(1);
+        }
+    }
+
+    fn on_key_tasks(&mut self, key: KeyEvent) {
+        let rows = self.visible_rows();
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('d') => self.detail_scroll = self.detail_scroll.saturating_add(10),
+                KeyCode::Char('u') => self.detail_scroll = self.detail_scroll.saturating_sub(10),
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.task_sel = (self.task_sel + 1).min(rows.saturating_sub(1));
+                self.detail_scroll = 0;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.task_sel = self.task_sel.saturating_sub(1);
+                self.detail_scroll = 0;
+            }
+            KeyCode::PageDown => {
+                self.task_sel = (self.task_sel + 10).min(rows.saturating_sub(1));
+                self.detail_scroll = 0;
+            }
+            KeyCode::PageUp => {
+                self.task_sel = self.task_sel.saturating_sub(10);
+                self.detail_scroll = 0;
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.task_sel = 0;
+                self.detail_scroll = 0;
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.task_sel = rows.saturating_sub(1);
+                self.detail_scroll = 0;
+            }
+            KeyCode::Right | KeyCode::Char(']') => self.step_detail_tab(1),
+            KeyCode::Left | KeyCode::Char('[') => self.step_detail_tab(-1),
+            KeyCode::Char(c @ '1'..='4') => {
+                self.detail_tab = DETAIL_TABS[c as usize - '1' as usize];
+                self.detail_scroll = 0;
+            }
+            KeyCode::Char('/') => self.filter_mode = true,
+            KeyCode::Enter | KeyCode::Char('r') => self.start_wizard(),
+            KeyCode::Char('f') | KeyCode::Char('o') => {
+                if self.selected_task().is_some() {
+                    self.file_sel = 0;
+                    self.file_scroll = 0;
+                    self.overlay = Overlay::Files;
+                }
+            }
+            KeyCode::Char('v') => self.open_harbor_view(),
+            KeyCode::Char('d') => self.open_dataset_picker(),
+            _ => {}
+        }
+    }
+
+    fn on_key_files(&mut self, key: KeyEvent) {
+        let n_files = self
+            .files_for_selected()
+            .map(|f| f.listing.len())
+            .unwrap_or(0);
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('d') => self.file_scroll = self.file_scroll.saturating_add(10),
+                KeyCode::Char('u') => self.file_scroll = self.file_scroll.saturating_sub(10),
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('f') => {
+                self.overlay = Overlay::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.file_sel = (self.file_sel + 1).min(n_files.saturating_sub(1));
+                self.file_scroll = 0;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.file_sel = self.file_sel.saturating_sub(1);
+                self.file_scroll = 0;
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.file_sel = 0;
+                self.file_scroll = 0;
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.file_sel = n_files.saturating_sub(1);
+                self.file_scroll = 0;
+            }
+            KeyCode::PageDown => self.file_scroll = self.file_scroll.saturating_add(20),
+            KeyCode::PageUp => self.file_scroll = self.file_scroll.saturating_sub(20),
+            _ => {}
+        }
+    }
+
+    /// Contents of the file selected in the browser, cached per task+file.
+    pub fn browsed_file(&mut self) -> Option<(String, String)> {
+        let (task_name, dir) = {
+            let t = self.selected_task()?;
+            (t.name.clone(), t.dir.clone())
+        };
+        let sel = self.file_sel;
+        let rel = self.files_for_selected()?.listing.get(sel)?.0.clone();
+        let key = format!("{task_name}\u{0}{rel}");
+        let content = self
+            .file_content_cache
+            .entry(key)
+            .or_insert_with(|| data::read_task_file(&dir, &rel))
+            .clone();
+        Some((rel, content))
+    }
+
+    fn step_detail_tab(&mut self, dir: i32) {
+        let idx = DETAIL_TABS.iter().position(|&t| t == self.detail_tab).unwrap_or(0);
+        let n = DETAIL_TABS.len() as i32;
+        self.detail_tab = DETAIL_TABS[((idx as i32 + dir).rem_euclid(n)) as usize];
+        self.detail_scroll = 0;
+    }
+
+    /// Files behind the tests/solution/env tabs, loaded once per task.
+    pub fn files_for_selected(&mut self) -> Option<&TaskFiles> {
+        let (name, dir) = {
+            let t = self.selected_task()?;
+            (t.name.clone(), t.dir.clone())
+        };
+        Some(
+            self.files_cache
+                .entry(name)
+                .or_insert_with(|| data::load_task_files(&dir)),
+        )
+    }
+
+    fn on_key_jobs(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.job_sel = (self.job_sel + 1).min(self.jobs.len().saturating_sub(1))
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.job_sel = self.job_sel.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => self.job_sel = 0,
+            KeyCode::Char('G') | KeyCode::End => {
+                self.job_sel = self.jobs.len().saturating_sub(1)
+            }
+            KeyCode::Char('l') | KeyCode::Enter => {
+                if let Some(p) = self.log_path_for_selected_job() {
+                    self.log_target = Some(p);
+                    self.log_scroll = 0;
+                    self.log_follow = true;
+                    self.overlay = Overlay::Log;
+                } else {
+                    self.set_status(
+                        "no tbtui log for this job (it was started outside tbrun start)",
+                    );
+                }
+            }
+            KeyCode::Char('v') => self.open_harbor_view(),
+            KeyCode::Char('R') => {
+                self.refresh_jobs();
+                self.set_status("jobs refreshed");
+            }
+            _ => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- wizard
+
+    fn start_wizard(&mut self) {
+        self.pending = Pending {
+            task: self.selected_task().map(|t| t.name.clone()),
+            harness: None,
+            model: None,
+            n_concurrent: if self.task_sel == 0 { 4 } else { 1 },
+        };
+        self.picker_sel = 0;
+        self.checks = None;
+        self.overlay = Overlay::Harness;
+    }
+
+    // --------------------------------------------------------- benchmarks
+
+    fn open_dataset_picker(&mut self) {
+        self.datasets = data::dataset_list(self.tbrun_py.as_deref());
+        self.picker_sel = self
+            .datasets
+            .iter()
+            .position(|d| d.name == self.dataset)
+            .unwrap_or(0);
+        self.overlay = Overlay::Dataset;
+    }
+
+    fn on_key_dataset(&mut self, key: KeyEvent) {
+        let rows = self.datasets.len() + 1; // + custom entry
+        match key.code {
+            KeyCode::Esc => self.overlay = Overlay::None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.picker_sel = (self.picker_sel + 1).min(rows - 1)
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.picker_sel = self.picker_sel.saturating_sub(1),
+            KeyCode::Enter => {
+                if self.picker_sel == self.datasets.len() {
+                    self.input.clear();
+                    self.overlay = Overlay::DatasetCustom;
+                } else {
+                    let d = self.datasets[self.picker_sel].clone();
+                    self.choose_dataset(&d.name, d.is_ready());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_key_dataset_custom(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.overlay = Overlay::Dataset,
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char(c) => self.input.push(c),
+            KeyCode::Enter => {
+                let name = self.input.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                let ready = data::count_cached_tasks(&name).is_some();
+                self.choose_dataset(&name, ready);
+            }
+            _ => {}
+        }
+    }
+
+    /// Switch straight to a cached benchmark; fetch one that is not cached
+    /// yet, because selecting a dataset with no tasks on disk would otherwise
+    /// hand you an empty screen.
+    fn choose_dataset(&mut self, name: &str, ready: bool) {
+        if ready {
+            self.switch_dataset(name);
+        } else {
+            self.start_download(name);
+        }
+    }
+
+    fn switch_dataset(&mut self, name: &str) {
+        self.dataset = name.to_string();
+        self.tasks = data::scan_tasks(name);
+        self.task_sel = if self.tasks.is_empty() { 0 } else { 1 };
+        self.filter.clear();
+        self.filter_mode = false;
+        self.detail_scroll = 0;
+        self.overlay = Overlay::None;
+        self.set_status(format!("benchmark: {name} ({} tasks)", self.tasks.len()));
+    }
+
+    /// Runs on a background thread: `swebench-verified` is 500 tasks, and a
+    /// frozen terminal for the length of that download is not acceptable.
+    fn start_download(&mut self, name: &str) {
+        if self.downloading.is_some() {
+            self.set_status("a download is already running");
+            return;
+        }
+        let name = name.to_string();
+        let (tx, rx) = mpsc::channel();
+        self.download_rx = Some(rx);
+        self.downloading = Some(name.clone());
+        self.set_status(format!("downloading {name}... (the UI stays live)"));
+        // Retarget on this thread too: it talks to the registry, so it belongs
+        // anywhere but the UI thread.
+        let tbrun_py = self.tbrun_py.clone();
+        std::thread::spawn(move || {
+            let sent = data::download_dataset(&name).map(|_| {
+                let note = data::retarget_native(tbrun_py.as_deref(), &name);
+                (name, note)
+            });
+            let _ = tx.send(sent);
+        });
+    }
+
+    fn on_key_harness(&mut self, key: KeyEvent) {
+        let rows = self.harnesses.len() + 1; // + custom entry
+        match key.code {
+            KeyCode::Esc => self.overlay = Overlay::None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.picker_sel = (self.picker_sel + 1).min(rows - 1)
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.picker_sel = self.picker_sel.saturating_sub(1),
+            KeyCode::Enter => {
+                if self.picker_sel == self.harnesses.len() {
+                    self.input.clear();
+                    self.overlay = Overlay::HarnessCustom;
+                } else {
+                    let h = self.harnesses[self.picker_sel].clone();
+                    let uses_llm = h.uses_llm;
+                    self.pending.harness = Some(h);
+                    if uses_llm {
+                        self.open_model_picker();
+                    } else {
+                        self.pending.model = None;
+                        self.enter_confirm();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Open the model picker: fresh credentials snapshot, fresh Ollama probe.
+    fn open_model_picker(&mut self) {
+        self.auth = AuthSnapshot::capture();
+        self.probe_ollama();
+        self.picker_sel = 0;
+        self.overlay = Overlay::Model;
+    }
+
+    /// Static catalog plus local Ollama models, minus the ones the pending
+    /// harness cannot call. The "custom…" row (index == len) is not included.
+    pub fn visible_models(&self) -> Vec<&ModelChoice> {
+        let harness = self.pending.harness.as_ref().map(|h| h.name.as_str()).unwrap_or("");
+        self.models
+            .iter()
+            .chain(self.ollama.iter().flatten())
+            .filter(|m| data::model_visible(harness, &m.name))
+            .collect()
+    }
+
+    fn on_key_model(&mut self, key: KeyEvent) {
+        let n_models = self.visible_models().len();
+        let rows = n_models + 1; // + custom entry
+        match key.code {
+            KeyCode::Esc => {
+                self.picker_sel = 0;
+                self.overlay = Overlay::Harness;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.picker_sel = (self.picker_sel + 1).min(rows - 1)
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.picker_sel = self.picker_sel.saturating_sub(1),
+            KeyCode::Enter => {
+                if self.picker_sel == n_models {
+                    self.input.clear();
+                    self.overlay = Overlay::ModelCustom;
+                } else {
+                    self.pending.model =
+                        Some(self.visible_models()[self.picker_sel].name.clone());
+                    self.enter_confirm();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_key_text_input(&mut self, key: KeyEvent) {
+        let is_harness = self.overlay == Overlay::HarnessCustom;
+        match key.code {
+            KeyCode::Esc => {
+                self.overlay = if is_harness { Overlay::Harness } else { Overlay::Model }
+            }
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char(c) => self.input.push(c),
+            KeyCode::Enter => {
+                let value = self.input.trim().to_string();
+                if value.is_empty() {
+                    return;
+                }
+                if is_harness {
+                    self.pending.harness = Some(HarnessInfo {
+                        name: value,
+                        summary: "your own harness (import path)".into(),
+                        uses_llm: true,
+                    });
+                    self.open_model_picker();
+                } else {
+                    self.pending.model = Some(value);
+                    self.enter_confirm();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn enter_confirm(&mut self) {
+        self.overlay = Overlay::Confirm;
+        self.checks = None;
+        self.auth = AuthSnapshot::capture();
+        let harness = self.pending.harness.as_ref().map(|h| h.name.clone()).unwrap_or_default();
+        let uses_llm = self.pending.harness.as_ref().map(|h| h.uses_llm).unwrap_or(true);
+        let model = self.pending.model.clone();
+        let (tx, rx) = mpsc::channel();
+        self.checks_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(data::preflight(&harness, uses_llm, model.as_deref()));
+        });
+    }
+
+    fn on_key_confirm(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                let uses_llm =
+                    self.pending.harness.as_ref().map(|h| h.uses_llm).unwrap_or(true);
+                if uses_llm {
+                    self.open_model_picker();
+                } else {
+                    self.picker_sel = 0;
+                    self.overlay = Overlay::Harness;
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') => self.step_concurrency(-1),
+            KeyCode::Right | KeyCode::Char('l') => self.step_concurrency(1),
+            KeyCode::Enter => self.launch(),
+            _ => {}
+        }
+    }
+
+    fn step_concurrency(&mut self, dir: i32) {
+        let idx = CONCURRENCY_STEPS
+            .iter()
+            .position(|&n| n == self.pending.n_concurrent)
+            .unwrap_or(0) as i32;
+        let idx = (idx + dir).clamp(0, CONCURRENCY_STEPS.len() as i32 - 1) as usize;
+        self.pending.n_concurrent = CONCURRENCY_STEPS[idx];
+    }
+
+    pub fn run_spec(&self) -> Option<RunSpec> {
+        let harness = self.pending.harness.as_ref()?;
+        let task = self.pending.task.clone();
+        Some(RunSpec {
+            dataset: self.dataset.clone(),
+            // `harbor run -d NAME` re-resolves the dataset and would build the
+            // amd64 images, which docker refuses here - so ask tbrun whether
+            // this task has to be built from the retargeted cache instead.
+            source_dir: data::native_source(
+                self.tbrun_py.as_deref(), &self.dataset, task.as_deref()),
+            task,
+            harness: harness.name.clone(),
+            model: if harness.uses_llm { self.pending.model.clone() } else { None },
+            n_concurrent: self.pending.n_concurrent,
+        })
+    }
+
+    fn launch(&mut self) {
+        let Some(spec) = self.run_spec() else { return };
+        match data::spawn_run(&spec, &self.jobs_dir) {
+            Ok(job) => {
+                self.set_status(format!(
+                    "started {} - {} on {}",
+                    job.job_name,
+                    spec.harness,
+                    spec.task.as_deref().unwrap_or("ALL TASKS"),
+                ));
+                self.running.push(job);
+                self.overlay = Overlay::None;
+                self.view = View::Jobs;
+                self.job_sel = 0;
+                self.refresh_jobs();
+            }
+            Err(e) => self.set_status(format!("could not start harbor: {e}")),
+        }
+    }
+
+    // ------------------------------------------------------------ log / view
+
+    fn on_key_log(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('l') => {
+                self.overlay = Overlay::None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.log_follow = false;
+                self.log_scroll = self.log_scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => self.log_scroll += 1,
+            KeyCode::PageUp => {
+                self.log_follow = false;
+                self.log_scroll = self.log_scroll.saturating_sub(20);
+            }
+            KeyCode::PageDown => self.log_scroll += 20,
+            KeyCode::Char('f') | KeyCode::End | KeyCode::Char('G') => {
+                self.log_follow = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn open_harbor_view(&mut self) {
+        if let Some(url) = &self.view_url {
+            data::open_in_browser(url);
+            self.set_status(format!("opened {url}"));
+            return;
+        }
+        if self.view_proc.is_some() {
+            self.set_status("harbor view is starting - waiting for its URL");
+            self.view_open_pending = true;
+            return;
+        }
+        match data::start_harbor_view(&self.jobs_dir) {
+            Ok((child, log)) => {
+                self.view_proc = Some(child);
+                self.view_log = Some(log);
+                self.view_open_pending = true;
+                self.set_status("starting harbor view - browser will open when it is up");
+            }
+            Err(e) => self.set_status(format!("could not start harbor view: {e}")),
+        }
+    }
+}

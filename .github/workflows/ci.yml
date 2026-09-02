@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cli:
+    name: tbrun (python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # tbrun has no third-party dependencies - stdlib only, by design.
+      - run: python -m unittest test_tbrun -v
+
+  tui:
+    name: tbtui (rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tbtui
+      - run: cargo clippy --manifest-path tbtui/Cargo.toml --release -- -D warnings
+      - run: cargo build --manifest-path tbtui/Cargo.toml --release
