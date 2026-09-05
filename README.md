@@ -139,13 +139,15 @@ being a viewer and starts being useful:
 
 ## The benchmarks
 
-Fifteen are offered by name. Any other Harbor dataset works too — type its name
+Seventeen are offered by name. Any other Harbor dataset works too — type its name
 in the UI or pass `-d`. Browse the rest at
 [hub.harborframework.com/datasets](https://hub.harborframework.com/datasets).
 
 | benchmark | tasks | what it measures |
 |---|--:|---|
 | `terminal-bench/terminal-bench-2-1` | 89 | general terminal work — compile, debug, configure, exploit. The default. |
+| `terminal-bench/terminal-bench@4.0.0` | 66 | Terminal-Bench 4 — a wholly new task set, no task shared with 2.1. Pinned, because the bare name follows whatever the registry tags `latest`. |
+| `terminal-bench/terminal-bench@3.0.0` | 74 | Terminal-Bench 3 — the set 4.0 was cut down from; it keeps the 8 tasks 4.0 dropped. |
 | `humanevalfix` | 164 | repair a subtly broken Python function until `check()` passes. Tiny containers, the cheapest real signal there is. |
 | `gso` | 102 | make real Python repos faster — llama-cpp-python, HF datasets. Scored on measured speedup, so refactoring gets a number. |
 | `algotune` | 154 | rewrite a reference algorithm to run faster. Speedup-scored, like gso but self-contained. |
@@ -163,6 +165,10 @@ in the UI or pass `-d`. Browse the rest at
 
 Task counts are a hint for sizing a benchmark you have not downloaded yet; once
 it is cached the real count is scanned from disk.
+
+Harbor caches tasks under the publishing org, so the three `terminal-bench/*`
+versions share one cache directory — the ready count shown against them is the
+union of everything downloaded from that org, not that version's task list.
 
 ## Apple silicon
 

@@ -9,13 +9,27 @@
     "  https://raw.githubusercontent.com/laude-institute/harbor/main/registry.json",
     "",
     "`tasks` is a hint used only to size a benchmark you have not downloaded",
-    "yet. Once it is in the cache the real count is scanned from disk."
+    "yet. Once it is in the cache the real count is scanned from disk.",
+    "",
+    "Harbor caches tasks under the publishing org, so every terminal-bench/*",
+    "version shares one directory: the ready count next to them is the union",
+    "of everything downloaded from that org, not that version's task list."
   ],
   "datasets": [
     {
       "name": "terminal-bench/terminal-bench-2-1",
       "tasks": 89,
       "what": "general terminal work - compile, debug, configure, exploit. The default."
+    },
+    {
+      "name": "terminal-bench/terminal-bench@4.0.0",
+      "tasks": 66,
+      "what": "Terminal-Bench 4 - a wholly new task set, no task shared with 2.1. Pinned, because the bare name follows whatever the registry tags latest."
+    },
+    {
+      "name": "terminal-bench/terminal-bench@3.0.0",
+      "tasks": 74,
+      "what": "Terminal-Bench 3 - the set 4.0 was cut down from; it keeps the 8 tasks 4.0 dropped."
     },
     {
       "name": "humanevalfix",
