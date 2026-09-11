@@ -27,12 +27,13 @@ pub struct TaskMeta {
     pub dir: PathBuf,
 }
 
-/// The opening line of a function definition, normalised, or None.
+/// The opening line of a function definition and the name it declares, or
+/// None.
 ///
 /// humanevalfix ships no `[task] description` and no docstrings, so the
 /// signature embedded in instruction.md - `def max_fill(grid, capacity)` - is
 /// the only text that tells one of its 164 tasks from another.
-fn signature_line(line: &str) -> Option<String> {
+fn signature(line: &str) -> Option<(String, String)> {
     let t = line.trim();
     let kw = ["def ", "fn ", "func ", "function "]
         .into_iter()
@@ -44,7 +45,90 @@ fn signature_line(line: &str) -> Option<String> {
     if name_end == 0 || !rest[name_end..].trim_start().starts_with('(') {
         return None;
     }
-    Some(t.trim_end_matches([':', '{', ' ']).to_string())
+    let sig = t.trim_end_matches([':', '{', ' ']).to_string();
+    Some((sig, rest[..name_end].to_string()))
+}
+
+/// True when `name` is called somewhere in `s` - the bare identifier followed
+/// by an open paren, so `fill` does not match `max_fill(`.
+fn calls(s: &str, name: &str) -> bool {
+    s.match_indices(name)
+        .filter(|(i, _)| {
+            s[..*i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        })
+        .any(|(i, _)| s[i + name.len()..].trim_start().starts_with('('))
+}
+
+/// Walks `s` tracking bracket nesting outside string literals. Returns the
+/// depth left open at the end, and the byte offset of the first comma seen at
+/// depth zero.
+fn scan_brackets(s: &str) -> (i32, Option<usize>) {
+    let (mut depth, mut quote, mut comma) = (0i32, None::<char>, None);
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 && comma.is_none() => comma = Some(i),
+            _ => {}
+        }
+    }
+    (depth, comma)
+}
+
+/// Everything up to the first comma that is not inside brackets or a string.
+///
+/// Test lines carry a debugging message - `assert max_fill(grid, 1) == 6,
+/// "Error"` - and only the assertion itself is worth the column.
+fn before_trailing_message(s: &str) -> &str {
+    match scan_brackets(s) {
+        (_, Some(i)) => &s[..i],
+        (_, None) => s,
+    }
+}
+
+/// The first assertion in `instruction` that exercises `name`, stripped of the
+/// `assert` keyword and any trailing failure message.
+///
+/// On a dataset like humanevalfix the prose is the same sentence on every
+/// task, so a worked example - `max_fill([[0,0,1,0]], 1) == 6` - is the only
+/// thing that can say what the function is for. 161 of the 164 tasks have one.
+fn worked_example(instruction: &str, name: &str) -> Option<String> {
+    /// A long list literal is written across several lines; an assertion cut
+    /// at the first newline reads as `== [` and says nothing.
+    const MAX_CONTINUATION_LINES: usize = 4;
+
+    let lines: Vec<&str> = instruction.lines().collect();
+    lines.iter().enumerate().find_map(|(i, line)| {
+        let body = line.trim().strip_prefix("assert ")?;
+        if !calls(body, name) {
+            return None;
+        }
+        let mut whole = body.to_string();
+        for next in lines[i + 1..].iter().take(MAX_CONTINUATION_LINES) {
+            if scan_brackets(&whole).0 <= 0 {
+                break;
+            }
+            whole.push(' ');
+            whole.push_str(next.trim());
+        }
+        let example = collapse_ws(before_trailing_message(&whole));
+        (!example.is_empty()).then_some(example)
+    })
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -61,7 +145,7 @@ fn first_paragraph(text: &str) -> String {
             let code_ish = t.is_empty()
                 || t.starts_with('#')
                 || line.starts_with([' ', '\t'])
-                || signature_line(line).is_some();
+                || signature(line).is_some();
             if code_ish {
                 continue;
             }
@@ -77,19 +161,25 @@ fn first_paragraph(text: &str) -> String {
 /// one, else whatever instruction.md can be made to say.
 ///
 /// The signature leads rather than trails because the list column truncates
-/// from the right, and on humanevalfix the prose is the same sentence on every
-/// single task - it is the signature that has to survive the cut.
+/// from the right. What follows it is a worked example from the task's own
+/// tests where there is one, because a dataset that ships no description
+/// usually ships no per-task prose either - on humanevalfix the paragraph is
+/// the same sentence 164 times, and only the example says what the function
+/// does. Prose is the fallback for the tasks with no assertion to show.
 pub fn derive_summary(description: &str, instruction: &str) -> String {
     let described = collapse_ws(description);
     if !described.is_empty() {
         return described;
     }
-    let prose = first_paragraph(instruction);
-    match instruction.lines().find_map(signature_line) {
-        Some(sig) if prose.is_empty() => sig,
-        Some(sig) => format!("{sig} — {prose}"),
-        None => prose,
+    let Some((sig, name)) = instruction.lines().find_map(signature) else {
+        return first_paragraph(instruction);
+    };
+    let gloss = worked_example(instruction, &name)
+        .unwrap_or_else(|| first_paragraph(instruction));
+    if gloss.is_empty() {
+        return sig;
     }
+    format!("{sig} — {gloss}")
 }
 
 /// `'2G'` -> 2048, `'512M'` -> 512, `'2048'` -> 2048.
@@ -1212,6 +1302,10 @@ Environment has been set up for you to start working.
 def max_fill(grid, capacity):
     import math
     return sum([math.floor(sum(arr)/capacity) for arr in grid])
+
+def check(max_fill):
+    assert True, \"This prints if this assert fails 1 (good for debugging!)\"
+    assert max_fill([[0,0,1,0], [0,1,0,0]], 1) == 6, \"Error\"
 ";
 
     #[test]
@@ -1227,7 +1321,48 @@ def max_fill(grid, capacity):
         // column truncates from the right.
         let got = derive_summary("", HUMANEVALFIX_INSTRUCTION);
         assert!(got.starts_with("def max_fill(grid, capacity)"), "{got}");
-        assert!(got.contains("Please fix the function in Python__115.py"), "{got}");
+    }
+
+    #[test]
+    fn summary_shows_a_worked_example_rather_than_boilerplate() {
+        // What the function is for comes from the test, not from the sentence
+        // every task in the dataset repeats.
+        let got = derive_summary("", HUMANEVALFIX_INSTRUCTION);
+        assert_eq!(
+            got,
+            "def max_fill(grid, capacity) — max_fill([[0,0,1,0], [0,1,0,0]], 1) == 6"
+        );
+        assert!(!got.contains("Please fix"), "boilerplate must not survive: {got}");
+    }
+
+    #[test]
+    fn worked_example_skips_asserts_about_other_functions() {
+        // `assert True` and a helper's assertion are not this task's example,
+        // and `fill(` must not match inside `max_fill(`.
+        let instruction = "def max_fill(grid):\n\nassert True, \"noise\"\n\
+            assert helper(3) == 1\nassert max_fill([[1]]) == 1\n";
+        assert_eq!(
+            derive_summary("", instruction),
+            "def max_fill(grid) — max_fill([[1]]) == 1"
+        );
+        assert!(!calls("max_fill(x)", "fill"), "must not match mid-identifier");
+    }
+
+    #[test]
+    fn worked_example_follows_an_assertion_across_lines() {
+        // humanevalfix wraps its long list literals, and the first physical
+        // line of one of those asserts ends at "== [".
+        let instruction = "def f(xs):\n\nassert f('a') == [\n  'a',\n  'b',\n]\n";
+        assert_eq!(derive_summary("", instruction), "def f(xs) — f('a') == [ 'a', 'b', ]");
+    }
+
+    #[test]
+    fn trailing_failure_message_is_cut_but_inner_commas_are_kept() {
+        assert_eq!(
+            before_trailing_message("f([1, 2], \"a,b\") == 3, \"Error, really\""),
+            "f([1, 2], \"a,b\") == 3"
+        );
+        assert_eq!(before_trailing_message("f(1) == 2"), "f(1) == 2");
     }
 
     #[test]

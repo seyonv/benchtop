@@ -253,7 +253,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_tasks(f: &mut Frame, app: &mut App, area: Rect) {
     let [left, right] =
-        Layout::horizontal([Constraint::Percentage(42), Constraint::Min(30)]).areas(area);
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Min(30)]).areas(area);
 
     let filtered = app.filtered_tasks();
     // Room for the summary after the "     " gutter, inside the border.
@@ -280,7 +280,9 @@ fn draw_tasks(f: &mut Frame, app: &mut App, area: Rect) {
         ])];
         // The whole point of the column: on humanevalfix the name is
         // "python-115" and this is the only thing that identifies the task.
-        for l in wrap_clamped(&t.summary, desc_w, 2) {
+        // Three lines, not two: a worked example is wider than a sentence and
+        // reads as nothing at all when it is cut mid-argument.
+        for l in wrap_clamped(&t.summary, desc_w, 3) {
             rows.push(Line::from(Span::styled(
                 format!("     {l}"),
                 Style::new().fg(WHITE),
