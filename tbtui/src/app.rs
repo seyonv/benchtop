@@ -16,27 +16,27 @@ use crate::data::{
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DetailTab {
     Describe,
-    Tests,
-    Solution,
-    Env,
+    Files,
 }
 
-pub const DETAIL_TABS: [DetailTab; 4] = [
-    DetailTab::Describe,
-    DetailTab::Tests,
-    DetailTab::Solution,
-    DetailTab::Env,
-];
+pub const DETAIL_TABS: [DetailTab; 2] = [DetailTab::Describe, DetailTab::Files];
 
 impl DetailTab {
     pub fn title(self) -> &'static str {
         match self {
             DetailTab::Describe => "describe",
-            DetailTab::Tests => "tests",
-            DetailTab::Solution => "solution",
-            DetailTab::Env => "env",
+            DetailTab::Files => "files",
         }
     }
+}
+
+/// Which pane the arrow keys drive. The task list owns them until `f` hands
+/// them to the detail pane, which is what makes reading a task's files a
+/// matter of ↑↓ rather than ^d.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Focus {
+    List,
+    Detail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,9 +102,10 @@ pub struct App {
     pub filter_mode: bool,
     pub detail_tab: DetailTab,
     pub detail_scroll: u16,
+    pub focus: Focus,
     files_cache: HashMap<String, TaskFiles>,
 
-    // file browser overlay
+    // files tab, shared with the fullscreen browser overlay
     pub file_sel: usize,
     pub file_scroll: u16,
     file_content_cache: HashMap<String, String>,
@@ -164,6 +165,7 @@ impl App {
             filter_mode: false,
             detail_tab: DetailTab::Describe,
             detail_scroll: 0,
+            focus: Focus::List,
             files_cache: HashMap::new(),
             file_sel: 0,
             file_scroll: 0,
@@ -423,6 +425,15 @@ impl App {
             }
             return;
         }
+        // esc means "back out of where I am" before it means "quit": with the
+        // detail pane focused it hands the arrow keys back to the list.
+        if key.code == KeyCode::Esc
+            && self.view == View::Tasks
+            && self.focus == Focus::Detail
+        {
+            self.focus = Focus::List;
+            return;
+        }
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             KeyCode::Char('?') => self.overlay = Overlay::Help,
@@ -442,67 +453,150 @@ impl App {
         }
     }
 
+    /// Called after the filter changes: the row under the cursor is a
+    /// different task now, so nothing about the old one survives.
     fn clamp_task_sel(&mut self) {
         let rows = self.visible_rows();
         if self.task_sel >= rows {
             self.task_sel = rows.saturating_sub(1);
         }
+        self.detail_scroll = 0;
+        self.file_sel = 0;
+        self.file_scroll = 0;
     }
 
     fn on_key_tasks(&mut self, key: KeyEvent) {
-        let rows = self.visible_rows();
+        // ^d/^u keep scrolling the detail pane from either side, as an alias
+        // for the ↑↓ that focusing the pane now gives you.
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                KeyCode::Char('d') => self.detail_scroll = self.detail_scroll.saturating_add(10),
-                KeyCode::Char('u') => self.detail_scroll = self.detail_scroll.saturating_sub(10),
+                KeyCode::Char('d') => self.scroll_detail(10),
+                KeyCode::Char('u') => self.scroll_detail(-10),
                 _ => {}
             }
             return;
         }
+        // Keys that mean the same thing whichever pane has focus.
         match key.code {
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.task_sel = (self.task_sel + 1).min(rows.saturating_sub(1));
-                self.detail_scroll = 0;
+            KeyCode::Right | KeyCode::Char(']') => return self.step_detail_tab(1),
+            KeyCode::Left | KeyCode::Char('[') => return self.step_detail_tab(-1),
+            KeyCode::Char(c @ '1'..='9') => {
+                let i = c as usize - '1' as usize;
+                if i < DETAIL_TABS.len() {
+                    self.detail_tab = DETAIL_TABS[i];
+                    self.detail_scroll = 0;
+                }
+                return;
             }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.task_sel = self.task_sel.saturating_sub(1);
-                self.detail_scroll = 0;
+            KeyCode::Char('f') => {
+                self.focus = match self.focus {
+                    Focus::List => Focus::Detail,
+                    Focus::Detail => Focus::List,
+                };
+                return;
             }
-            KeyCode::PageDown => {
-                self.task_sel = (self.task_sel + 10).min(rows.saturating_sub(1));
-                self.detail_scroll = 0;
-            }
-            KeyCode::PageUp => {
-                self.task_sel = self.task_sel.saturating_sub(10);
-                self.detail_scroll = 0;
-            }
-            KeyCode::Char('g') | KeyCode::Home => {
-                self.task_sel = 0;
-                self.detail_scroll = 0;
-            }
-            KeyCode::Char('G') | KeyCode::End => {
-                self.task_sel = rows.saturating_sub(1);
-                self.detail_scroll = 0;
-            }
-            KeyCode::Right | KeyCode::Char(']') => self.step_detail_tab(1),
-            KeyCode::Left | KeyCode::Char('[') => self.step_detail_tab(-1),
-            KeyCode::Char(c @ '1'..='4') => {
-                self.detail_tab = DETAIL_TABS[c as usize - '1' as usize];
-                self.detail_scroll = 0;
-            }
-            KeyCode::Char('/') => self.filter_mode = true,
-            KeyCode::Enter | KeyCode::Char('r') => self.start_wizard(),
-            KeyCode::Char('f') | KeyCode::Char('o') => {
+            KeyCode::Char('F') => {
                 if self.selected_task().is_some() {
-                    self.file_sel = 0;
                     self.file_scroll = 0;
                     self.overlay = Overlay::Files;
                 }
+                return;
             }
-            KeyCode::Char('v') => self.open_harbor_view(),
+            KeyCode::Enter | KeyCode::Char('r') => return self.start_wizard(),
+            KeyCode::Char('v') => return self.open_harbor_view(),
+            _ => {}
+        }
+        match self.focus {
+            Focus::List => self.on_key_task_list(key),
+            Focus::Detail => self.on_key_task_detail(key),
+        }
+    }
+
+    fn on_key_task_list(&mut self, key: KeyEvent) {
+        let rows = self.visible_rows();
+        let last = rows.saturating_sub(1);
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => self.select_task((self.task_sel + 1).min(last)),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.select_task(self.task_sel.saturating_sub(1))
+            }
+            KeyCode::PageDown => self.select_task((self.task_sel + 10).min(last)),
+            KeyCode::PageUp => self.select_task(self.task_sel.saturating_sub(10)),
+            KeyCode::Char('g') | KeyCode::Home => self.select_task(0),
+            KeyCode::Char('G') | KeyCode::End => self.select_task(last),
+            KeyCode::Char('/') => self.filter_mode = true,
             KeyCode::Char('d') => self.open_dataset_picker(),
             _ => {}
         }
+    }
+
+    fn on_key_task_detail(&mut self, key: KeyEvent) {
+        let on_files = self.detail_tab == DetailTab::Files;
+        match key.code {
+            KeyCode::Esc => self.focus = Focus::List,
+            KeyCode::Down | KeyCode::Char('j') => {
+                if on_files {
+                    self.step_file(1)
+                } else {
+                    self.scroll_detail(1)
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if on_files {
+                    self.step_file(-1)
+                } else {
+                    self.scroll_detail(-1)
+                }
+            }
+            KeyCode::PageDown => self.scroll_detail(15),
+            KeyCode::PageUp => self.scroll_detail(-15),
+            // u16::MAX is clamped down to the real end when the pane renders,
+            // which is the only place the content height is known.
+            KeyCode::Char('G') | KeyCode::End => self.set_detail_scroll(u16::MAX),
+            KeyCode::Char('g') | KeyCode::Home => self.set_detail_scroll(0),
+            _ => {}
+        }
+    }
+
+    /// Move the task selection, resetting everything that was about the old task.
+    fn select_task(&mut self, idx: usize) {
+        if idx == self.task_sel {
+            return;
+        }
+        self.task_sel = idx;
+        self.detail_scroll = 0;
+        self.file_sel = 0;
+        self.file_scroll = 0;
+    }
+
+    fn step_file(&mut self, dir: i32) {
+        let n = self.files_for_selected().map(|f| f.listing.len()).unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        let next = (self.file_sel as i32 + dir).clamp(0, n as i32 - 1) as usize;
+        if next != self.file_sel {
+            self.file_sel = next;
+            self.file_scroll = 0;
+        }
+    }
+
+    /// The scroll offset of whichever body the detail pane is showing.
+    fn set_detail_scroll(&mut self, v: u16) {
+        if self.detail_tab == DetailTab::Files {
+            self.file_scroll = v;
+        } else {
+            self.detail_scroll = v;
+        }
+    }
+
+    fn scroll_detail(&mut self, delta: i32) {
+        let cur = if self.detail_tab == DetailTab::Files {
+            self.file_scroll
+        } else {
+            self.detail_scroll
+        };
+        self.set_detail_scroll((cur as i32 + delta).max(0) as u16);
     }
 
     fn on_key_files(&mut self, key: KeyEvent) {
@@ -519,7 +613,7 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('f') => {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('F') => {
                 self.overlay = Overlay::None
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -696,6 +790,9 @@ impl App {
         self.filter.clear();
         self.filter_mode = false;
         self.detail_scroll = 0;
+        self.file_sel = 0;
+        self.file_scroll = 0;
+        self.focus = Focus::List;
         self.overlay = Overlay::None;
         self.set_status(format!("benchmark: {name} ({} tasks)", self.tasks.len()));
     }
@@ -951,5 +1048,132 @@ impl App {
             }
             Err(e) => self.set_status(format!("could not start harbor view: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::TaskMeta;
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn code(c: KeyCode) -> KeyEvent {
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
+    fn task(name: &str) -> TaskMeta {
+        TaskMeta {
+            name: name.into(),
+            description: String::new(),
+            summary: String::new(),
+            difficulty: "easy".into(),
+            category: String::new(),
+            tags: vec![],
+            expert_min: None,
+            junior_min: None,
+            cpus: None,
+            memory_mb: None,
+            allow_internet: None,
+            instruction: String::new(),
+            dir: PathBuf::new(),
+        }
+    }
+
+    /// An app with three tasks and nothing else touched, so key handling can be
+    /// exercised without a terminal, a dataset or harbor.
+    fn app() -> App {
+        let mut app = App::new("test-dataset".into(), PathBuf::from("/tmp/tbtui-test"), None);
+        app.tasks = vec![task("alpha"), task("beta"), task("gamma")];
+        app.task_sel = 1;
+        app
+    }
+
+    #[test]
+    fn f_hands_the_arrow_keys_to_the_detail_pane_and_esc_gives_them_back() {
+        let mut a = app();
+        assert_eq!(a.focus, Focus::List);
+        a.on_key(key('f'));
+        assert_eq!(a.focus, Focus::Detail);
+        a.on_key(code(KeyCode::Esc));
+        assert_eq!(a.focus, Focus::List);
+        // f toggles too, so the same key gets you back out.
+        a.on_key(key('f'));
+        a.on_key(key('f'));
+        assert_eq!(a.focus, Focus::List);
+    }
+
+    #[test]
+    fn arrows_move_the_task_list_only_while_it_has_focus() {
+        let mut a = app();
+        a.on_key(key('j'));
+        assert_eq!(a.task_sel, 2);
+        a.on_key(key('f'));
+        a.on_key(key('j')); // now scrolls the describe pane instead
+        assert_eq!(a.task_sel, 2, "task selection must not move under detail focus");
+        assert_eq!(a.detail_scroll, 1);
+        a.on_key(key('k'));
+        assert_eq!(a.detail_scroll, 0);
+    }
+
+    #[test]
+    fn esc_unfocuses_rather_than_quitting_when_the_detail_pane_has_focus() {
+        let mut a = app();
+        a.on_key(key('f'));
+        a.on_key(code(KeyCode::Esc));
+        assert!(!a.should_quit);
+        // Back on the list, esc still quits.
+        a.on_key(code(KeyCode::Esc));
+        assert!(a.should_quit);
+    }
+
+    #[test]
+    fn digits_and_arrows_switch_detail_tabs_from_either_pane() {
+        let mut a = app();
+        a.on_key(key('2'));
+        assert_eq!(a.detail_tab, DetailTab::Files);
+        a.on_key(key('1'));
+        assert_eq!(a.detail_tab, DetailTab::Describe);
+        // There is no tab 3 any more; it must be ignored, not panic.
+        a.on_key(key('3'));
+        assert_eq!(a.detail_tab, DetailTab::Describe);
+        a.on_key(code(KeyCode::Right));
+        assert_eq!(a.detail_tab, DetailTab::Files);
+        a.on_key(code(KeyCode::Right));
+        assert_eq!(a.detail_tab, DetailTab::Describe, "tabs wrap");
+    }
+
+    #[test]
+    fn scrolling_targets_whichever_body_the_tab_is_showing() {
+        let mut a = app();
+        a.on_key(key('f'));
+        a.on_key(code(KeyCode::PageDown));
+        assert_eq!(a.detail_scroll, 15);
+        assert_eq!(a.file_scroll, 0);
+        a.on_key(key('2')); // files tab
+        a.on_key(code(KeyCode::PageDown));
+        assert_eq!(a.file_scroll, 15, "PgDn scrolls the file body on the files tab");
+    }
+
+    #[test]
+    fn moving_to_another_task_forgets_the_old_one_scroll_and_file() {
+        let mut a = app();
+        a.file_sel = 2;
+        a.file_scroll = 9;
+        a.detail_scroll = 4;
+        a.on_key(key('j'));
+        assert_eq!((a.file_sel, a.file_scroll, a.detail_scroll), (0, 0, 0));
+    }
+
+    #[test]
+    fn filtering_resets_the_detail_pane_too() {
+        let mut a = app();
+        a.detail_scroll = 7;
+        a.file_scroll = 3;
+        a.on_key(key('/'));
+        a.on_key(key('a'));
+        assert_eq!((a.detail_scroll, a.file_scroll), (0, 0));
     }
 }

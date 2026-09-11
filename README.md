@@ -86,14 +86,21 @@ Flags tbrun doesn't recognise are passed straight through to harbor, so
 | key | does |
 |---|---|
 | `↑` `↓` | move through the task list, easiest first |
-| `←` `→` | describe / tests / solution / env for the selected task |
-| `f` | browse every file in the task, syntax highlighted |
+| `←` `→` / `1` `2` | describe / files for the selected task |
+| `f` | focus the detail pane — then `↑` `↓` read it, `esc` gives them back |
+| `F` | read the selected file full screen |
 | `/` | filter tasks by name |
 | `enter` | pick a harness → pick a model → confirm → run |
 | `d` | switch to another benchmark |
 | `tab` | jobs view |
 | `?` | help |
 | `esc` `q` | quit |
+
+The task list carries a wrapped description under every name, so a benchmark
+whose task ids are `python-0` … `python-163` is still browsable — the column
+falls back to the function signature in `instruction.md` when the manifest
+ships no description of its own. The **files** tab lists every file in the
+task, syntax highlighted, `↑` `↓` to move between them.
 
 The model picker checks your credentials first and marks each model with
 whether you can actually call it — API key, subscription login (`claude

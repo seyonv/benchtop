@@ -5,11 +5,11 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::Frame;
 
-use crate::app::{App, DetailTab, Overlay, View, CONCURRENCY_STEPS};
+use crate::app::{App, DetailTab, Focus, Overlay, View, CONCURRENCY_STEPS};
 use crate::data::{self, JobStatus, TaskMeta};
 
 // ------------------------------------------------------------------- theme
@@ -25,6 +25,10 @@ pub const YELLOW: Color = Color::Rgb(0xff, 0xd7, 0x5f);
 pub const RED: Color = Color::Rgb(0xff, 0x5f, 0x5f);
 pub const MAGENTA: Color = Color::Rgb(0xd7, 0x87, 0xff);
 pub const WHITE: Color = Color::Rgb(0xe4, 0xe4, 0xe4);
+/// For the prose you are actually here to read - the task description and
+/// instruction.md. Brighter than WHITE, and a long way from the DIM these
+/// used to be rendered in.
+pub const BRIGHT: Color = Color::Rgb(0xf5, 0xf5, 0xf5);
 
 fn pane_block(title: String) -> Block<'static> {
     Block::bordered()
@@ -160,7 +164,10 @@ fn draw_files(f: &mut Frame, app: &mut App) {
         app.file_scroll = max_scroll;
     }
     let hint = if max_scroll > 0 {
-        format!(" ↑↓ pick file · ^d/^u scroll ({}/{max_scroll}) · esc close ", app.file_scroll)
+        format!(
+            " ↑↓ pick file · PgUp/PgDn scroll ({}/{max_scroll}) · esc close ",
+            app.file_scroll
+        )
     } else {
         " ↑↓ pick file · esc close ".to_string()
     };
@@ -215,11 +222,15 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let key_lines: Vec<Line> = match app.view {
         View::Tasks => vec![
             hint("enter", "run this task"),
-            hint("d", "change benchmark"),
-            hint("←→", "describe/tests/solution/env"),
+            hint("f", if app.focus == Focus::Detail {
+                "back to the task list"
+            } else {
+                "read the detail pane"
+            }),
+            hint("←→ / 1 2", "describe · files"),
             hint("/", "filter tasks"),
-            hint("tab", "jobs view"),
-            hint("?", "help"),
+            hint("d", "change benchmark"),
+            hint("tab", "jobs view · ? help"),
         ],
         View::Jobs => vec![
             hint("enter/l", "tail live log"),
@@ -245,23 +256,38 @@ fn draw_tasks(f: &mut Frame, app: &mut App, area: Rect) {
         Layout::horizontal([Constraint::Percentage(42), Constraint::Min(30)]).areas(area);
 
     let filtered = app.filtered_tasks();
+    // Room for the summary after the "     " gutter, inside the border.
+    let desc_w = left.width.saturating_sub(9).max(16) as usize;
     let mut items: Vec<ListItem> = Vec::with_capacity(filtered.len() + 1);
-    items.push(ListItem::new(Line::from(vec![
-        Span::styled("      ▶ ALL TASKS", Style::new().fg(ORANGE).bold()),
-        Span::styled("  (whole dataset)", Style::new().fg(DIM)),
-    ])));
+    items.push(ListItem::new(vec![
+        Line::from(vec![
+            Span::styled("      ▶ ALL TASKS", Style::new().fg(ORANGE).bold()),
+            Span::styled("  (whole dataset)", Style::new().fg(DIM)),
+        ]),
+        Line::default(),
+    ]));
     for (rank, &ti) in filtered.iter().enumerate() {
         let t = &app.tasks[ti];
         let time = t
             .expert_min
             .map(|m| format!("{:>4}m", m as i64))
             .unwrap_or_else(|| "   ?m".into());
-        items.push(ListItem::new(Line::from(vec![
+        let mut rows = vec![Line::from(vec![
             Span::styled(format!("{:>3} ", rank + 1), Style::new().fg(DIM)),
             difficulty_badge(&t.difficulty),
             Span::styled(format!(" {:<28}", truncate(&t.name, 28)), Style::new().fg(SKYBLUE)),
             Span::styled(time, Style::new().fg(DIM)),
-        ])));
+        ])];
+        // The whole point of the column: on humanevalfix the name is
+        // "python-115" and this is the only thing that identifies the task.
+        for l in wrap_clamped(&t.summary, desc_w, 2) {
+            rows.push(Line::from(Span::styled(
+                format!("     {l}"),
+                Style::new().fg(WHITE),
+            )));
+        }
+        rows.push(Line::default());
+        items.push(ListItem::new(rows));
     }
 
     let title = if app.filter.is_empty() && !app.filter_mode {
@@ -270,7 +296,9 @@ fn draw_tasks(f: &mut Frame, app: &mut App, area: Rect) {
         format!("tasks({})  /{}", filtered.len(), app.filter)
     };
     let list = List::new(items)
-        .block(pane_block(title))
+        .block(pane_block(title).border_style(Style::new().fg(
+            if app.focus == Focus::List { AQUA } else { STEEL },
+        )))
         .highlight_style(selected_style())
         .highlight_symbol("▍");
     let mut state = ListState::default();
@@ -282,36 +310,8 @@ fn draw_tasks(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_task_detail(f: &mut Frame, app: &mut App, area: Rect, filtered: &[usize]) {
     let on_task = app.selected_task().is_some();
-    // Prose is pre-wrapped to this width and rendered without the Wrap
-    // widget, so the line count - and therefore the scroll clamp - is exact.
-    let wrap_w = area.width.saturating_sub(4).max(20) as usize;
-    let text = if !on_task {
-        dataset_detail(app)
-    } else {
-        match app.detail_tab {
-            DetailTab::Describe => {
-                let t = app.selected_task().unwrap().clone();
-                task_detail(&t, filtered, app, wrap_w)
-            }
-            DetailTab::Tests => {
-                let files = app.files_for_selected().unwrap().tests.clone();
-                files_detail(&files, "no tests/ directory in this task")
-            }
-            DetailTab::Solution => {
-                let files = app.files_for_selected().unwrap().solution.clone();
-                files_detail(
-                    &files,
-                    "no reference solution shipped with this task \
-                     (oracle cannot score 1.0 on it)",
-                )
-            }
-            DetailTab::Env => {
-                let t = app.selected_task().unwrap().clone();
-                let files = app.files_for_selected().unwrap().clone();
-                env_detail(&t, &files)
-            }
-        }
-    };
+    let focused = app.focus == Focus::Detail;
+    let border = if focused { AQUA } else { STEEL };
 
     // Tab bar in the pane title, lazygit-style. Hidden on the ALL TASKS row.
     let mut title_spans: Vec<Span> = Vec::new();
@@ -327,109 +327,154 @@ fn draw_task_detail(f: &mut Frame, app: &mut App, area: Rect, filtered: &[usize]
         }
         title_spans.pop();
     } else {
-        title_spans.push(Span::styled(
-            " describe ",
-            Style::new().fg(ORANGE).bold(),
-        ));
+        title_spans.push(Span::styled(" describe ", Style::new().fg(ORANGE).bold()));
+    }
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(border))
+        .title(Line::from(title_spans));
+
+    if on_task && app.detail_tab == DetailTab::Files {
+        return draw_files_tab(f, app, area, block);
     }
 
-    // Clamp the scroll so ctrl-d cannot run past the end.
+    // Prose is pre-wrapped to this width and rendered without the Wrap
+    // widget, so the line count - and therefore the scroll clamp - is exact.
+    let wrap_w = area.width.saturating_sub(4).max(20) as usize;
+    let text = if on_task {
+        let t = app.selected_task().unwrap().clone();
+        task_detail(&t, filtered, app, wrap_w)
+    } else {
+        dataset_detail(app)
+    };
+
+    // Clamp the scroll so G / ^d cannot run past the end.
     let inner_h = area.height.saturating_sub(2) as usize;
     let max_scroll = text.lines.len().saturating_sub(inner_h) as u16;
     if app.detail_scroll > max_scroll {
         app.detail_scroll = max_scroll;
     }
-    let mut block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(STEEL))
-        .title(Line::from(title_spans));
+    let mut block = block;
     if on_task {
-        let hint = if max_scroll > 0 {
-            format!(
-                " ←→ tabs · f browse files · ^d/^u scroll ({}/{}) ",
-                app.detail_scroll, max_scroll
-            )
-        } else {
-            " ←→ tabs · f browse files ".to_string()
-        };
-        block = block.title_bottom(Span::styled(hint, Style::new().fg(DIM)));
+        block = block.title_bottom(Span::styled(
+            scroll_hint(focused, app.detail_scroll, max_scroll, "↑↓ scroll"),
+            Style::new().fg(if focused { HOTKEY } else { DIM }),
+        ));
     }
     f.render_widget(
-        Paragraph::new(text)
-            .block(block)
-            .scroll((app.detail_scroll, 0)),
+        Paragraph::new(text).block(block).scroll((app.detail_scroll, 0)),
         area,
     );
 }
 
-/// Render a set of task files as sections with a header per file.
-fn files_detail(files: &[(String, String)], empty_msg: &str) -> Text<'static> {
-    if files.is_empty() {
-        return Text::from(vec![
-            Line::default(),
-            Line::from(Span::styled(format!("  {empty_msg}"), Style::new().fg(DIM))),
-        ]);
+/// The bottom-title hint. Says what the pane can do right now, so `f` reads as
+/// the thing that unlocks the arrow keys rather than a mystery.
+fn scroll_hint(focused: bool, at: u16, max: u16, verb: &str) -> String {
+    if !focused {
+        return " press f to read this pane ".to_string();
     }
-    let mut lines = vec![Line::default()];
-    for (name, body) in files {
-        lines.push(Line::from(vec![
-            Span::styled("  ── ", Style::new().fg(STEEL)),
-            Span::styled(name.clone(), Style::new().fg(AQUA).bold()),
-            Span::styled(
-                " ─────────────────────────────────────",
-                Style::new().fg(STEEL),
-            ),
-        ]));
-        lines.extend(crate::highlight::highlight(name, body, "  "));
-        lines.push(Line::default());
+    if max > 0 {
+        format!(" {verb} ({at}/{max}) · PgUp/PgDn · g/G · esc unfocus ")
+    } else {
+        format!(" {verb} · esc unfocus ")
     }
-    Text::from(lines)
 }
 
-fn env_detail(t: &TaskMeta, files: &crate::data::TaskFiles) -> Text<'static> {
-    let label = |s: &str| Span::styled(format!("  {s:<12}"), Style::new().fg(ORANGE).bold());
-    let mut lines = vec![
-        Line::default(),
-        Line::from(vec![
-            label("resources"),
-            Span::styled(
-                format!(
-                    "{} cpu, {} MB ram, internet {}",
-                    t.cpus.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
-                    t.memory_mb.map(|m| m.to_string()).unwrap_or_else(|| "?".into()),
-                    match t.allow_internet {
-                        Some(true) => "yes",
-                        Some(false) => "no",
-                        None => "?",
-                    }
-                ),
-                Style::new().fg(WHITE),
-            ),
-        ]),
-        Line::default(),
-        Line::from(Span::styled(
-            "  ── files in this task ─────────────────────────",
-            Style::new().fg(STEEL),
-        )),
-    ];
-    for (rel, size) in &files.listing {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("  {:>8}  ", data::human_size(*size)),
-                Style::new().fg(DIM),
-            ),
-            Span::styled(rel.clone(), Style::new().fg(SKYBLUE)),
-        ]));
+/// Files tab: every file in the task on the left, the selected one
+/// syntax-highlighted on the right, inside a single border.
+fn draw_files_tab(f: &mut Frame, app: &mut App, area: Rect, block: Block<'static>) {
+    let listing = match app.files_for_selected() {
+        Some(files) => files.listing.clone(),
+        None => return,
+    };
+    let focused = app.focus == Focus::Detail;
+    let (rel, content) = app
+        .browsed_file()
+        .unwrap_or_else(|| ("(no files)".into(), String::new()));
+    let lines = crate::highlight::highlight(&rel, &content, " ");
+
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let max_scroll = lines.len().saturating_sub(inner_h) as u16;
+    if app.file_scroll > max_scroll {
+        app.file_scroll = max_scroll;
     }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "  press f to browse and read any of these files",
-        Style::new().fg(HOTKEY),
-    )));
-    lines.push(Line::default());
-    let env_files = files_detail(&files.environment, "no environment/ files");
-    lines.extend(env_files.lines);
-    Text::from(lines)
+    let block = block.title_bottom(Span::styled(
+        scroll_hint(focused, app.file_scroll, max_scroll, "↑↓ file · PgDn body"),
+        Style::new().fg(if focused { HOTKEY } else { DIM }),
+    ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    // The body is what you came to read, so the name column takes only what
+    // it needs and never more than two fifths of the pane. Sizes are left to
+    // the fullscreen browser - here they would cost a file name's worth of
+    // columns to say something nobody is browsing for.
+    let longest = listing.iter().map(|(rel, _)| rel.chars().count()).max().unwrap_or(18);
+    let name_w = (longest + 2).clamp(18, (inner.width * 2 / 5).max(18) as usize) as u16;
+
+    let items: Vec<ListItem> = listing
+        .iter()
+        .map(|(rel, _)| {
+            ListItem::new(Line::from(Span::styled(
+                format!(" {}", truncate_left(rel, name_w as usize - 3)),
+                Style::new().fg(SKYBLUE),
+            )))
+        })
+        .collect();
+    let [left, right] =
+        Layout::horizontal([Constraint::Length(name_w), Constraint::Min(10)]).areas(inner);
+    let list = List::new(items)
+        .block(Block::new().borders(Borders::RIGHT).border_style(Style::new().fg(STEEL)))
+        .highlight_style(if focused {
+            selected_style()
+        } else {
+            Style::new().fg(AQUA).add_modifier(Modifier::BOLD)
+        });
+    let mut state = ListState::default();
+    state.select((!listing.is_empty()).then_some(app.file_sel));
+    f.render_stateful_widget(list, left, &mut state);
+
+    f.render_widget(
+        Paragraph::new(Text::from(lines)).scroll((app.file_scroll, 0)),
+        right,
+    );
+}
+
+/// A section rule: `── title ─────────`, padded to the pane width.
+fn rule(title: &str, width: usize) -> Line<'static> {
+    let dashes = width.saturating_sub(title.chars().count() + 6);
+    Line::from(vec![
+        Span::styled("  ── ", Style::new().fg(STEEL)),
+        Span::styled(title.to_string(), Style::new().fg(AQUA).bold()),
+        Span::styled(format!(" {}", "─".repeat(dashes)), Style::new().fg(STEEL)),
+    ])
+}
+
+/// Prose, wrapped - except for lines that are really code, which keep their
+/// own shape. humanevalfix embeds a whole Python function in instruction.md
+/// and wrapping it destroys the indentation that makes it readable.
+fn prose_lines(body: &str, wrap_w: usize, color: Color) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for raw in body.split('\n') {
+        let code_ish = raw.starts_with([' ', '\t'])
+            || ["def ", "class ", "import ", "from ", "assert ", "return ", "@"]
+                .iter()
+                .any(|k| raw.trim_start().starts_with(k) && raw.trim_end().len() < wrap_w * 2);
+        if code_ish {
+            out.push(Line::from(Span::styled(
+                format!("  {}", raw.trim_end()),
+                Style::new().fg(color),
+            )));
+            continue;
+        }
+        for l in wrap_text(raw, wrap_w) {
+            out.push(Line::from(Span::styled(
+                format!("  {l}"),
+                Style::new().fg(color),
+            )));
+        }
+    }
+    out
 }
 
 fn task_detail(t: &TaskMeta, filtered: &[usize], app: &App, wrap_w: usize) -> Text<'static> {
@@ -442,6 +487,29 @@ fn task_detail(t: &TaskMeta, filtered: &[usize], app: &App, wrap_w: usize) -> Te
             Style::new().fg(AQUA).bold(),
         )),
         Line::default(),
+    ];
+
+    // The description and instruction.md lead: they are what you are reading
+    // the pane for. Metadata is below them, not above.
+    if !t.description.is_empty() {
+        lines.extend(prose_lines(&t.description, wrap_w, BRIGHT));
+        lines.push(Line::default());
+    }
+    if !t.instruction.is_empty() {
+        lines.push(rule("instruction.md", wrap_w));
+        lines.extend(prose_lines(&t.instruction, wrap_w, BRIGHT));
+        lines.push(Line::default());
+    }
+    if t.description.is_empty() && t.instruction.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  this task ships no description and no instruction.md",
+            Style::new().fg(DIM),
+        )));
+        lines.push(Line::default());
+    }
+
+    lines.push(rule("details", wrap_w));
+    lines.extend([
         Line::from(vec![
             label("complexity"),
             Span::styled(
@@ -492,28 +560,13 @@ fn task_detail(t: &TaskMeta, filtered: &[usize], app: &App, wrap_w: usize) -> Te
             ),
         ]),
         Line::default(),
-    ];
-    for l in wrap_text(&t.description, wrap_w) {
-        lines.push(Line::from(Span::styled(format!("  {l}"), Style::new().fg(WHITE))));
-    }
-    if !t.instruction.is_empty() {
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "  ── instruction.md ────────────────────────────",
-            Style::new().fg(STEEL),
-        )));
-        for l in wrap_text(&t.instruction, wrap_w) {
-            lines.push(Line::from(Span::styled(
-                format!("  {l}"),
-                Style::new().fg(DIM),
-            )));
-        }
-    }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "  press <enter> to run this task",
-        Style::new().fg(HOTKEY).bold(),
-    )));
+        Line::from(vec![
+            Span::styled("  press <enter>", Style::new().fg(HOTKEY).bold()),
+            Span::styled(" to run this task   ", Style::new().fg(WHITE)),
+            Span::styled("<2>", Style::new().fg(HOTKEY).bold()),
+            Span::styled(" to read its files", Style::new().fg(WHITE)),
+        ]),
+    ]);
     Text::from(lines)
 }
 
@@ -1016,12 +1069,16 @@ fn draw_help(f: &mut Frame) {
         row("↑↓ / jk", "move (list is ranked least → most complex)"),
         row("/", "filter by name, tag, category, difficulty"),
         row("enter", "run the selected task (picks harness + model)"),
-        row("←→ / [ ]", "detail tabs: describe, tests, solution, env"),
-        row("1-4", "jump straight to a detail tab"),
-        row("f", "browse every file in the task, full screen"),
+        row("←→ / 1 2", "detail tabs: describe, files"),
         row("d", "switch benchmark (humanevalfix, gso, ...); fetches if needed"),
-        row("^d / ^u", "scroll the detail pane"),
-        row("g / G", "jump to top / bottom"),
+        Line::default(),
+        section("reading a task"),
+        row("f", "focus the detail pane - then ↑↓ drive it, esc gives them back"),
+        row("↑↓ / jk", "scroll the description · pick a file on the files tab"),
+        row("PgUp/PgDn", "scroll the file body"),
+        row("g / G", "top / bottom"),
+        row("F", "read the selected file full screen"),
+        row("^d / ^u", "scroll the detail pane without focusing it"),
         Line::default(),
         section("jobs view"),
         row("enter / l", "tail the job's live log"),
@@ -1044,6 +1101,17 @@ fn draw_help(f: &mut Frame) {
 
 // ----------------------------------------------------------------- helpers
 
+/// Truncate a path from the left, so the file name survives and the directory
+/// is what gets sacrificed: `environment/workspace/x.py` -> `…space/x.py`.
+fn truncate_left(s: &str, n: usize) -> String {
+    let len = s.chars().count();
+    if len <= n {
+        return s.to_string();
+    }
+    let skip = len + 1 - n;
+    format!("…{}", s.chars().skip(skip).collect::<String>())
+}
+
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -1059,6 +1127,27 @@ fn fmt_min(m: Option<f64>) -> String {
         Some(m) => format!("{m:.0}m"),
         None => "?".into(),
     }
+}
+
+/// Wrap to `width`, keep at most `max_lines`, and mark a truncation with an
+/// ellipsis so a cut-off summary never reads as a complete one.
+fn wrap_clamped(s: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = wrap_text(s, width);
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            let keep = width.saturating_sub(1);
+            while last.chars().count() > keep {
+                last.pop();
+            }
+            last.push('…');
+        }
+    }
+    lines
 }
 
 fn wrap_text(s: &str, width: usize) -> Vec<String> {
@@ -1080,4 +1169,166 @@ fn wrap_text(s: &str, width: usize) -> Vec<String> {
         out.push(String::new());
     }
     out
+}
+
+// -------------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Focus;
+    use crate::data::TaskMeta;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::path::PathBuf;
+
+    #[test]
+    fn wrap_clamped_marks_a_summary_it_had_to_cut() {
+        let long = "def max_fill(grid, capacity) — please fix the function so that \
+                    every one of the test cases in the suite passes cleanly";
+        let got = wrap_clamped(long, 20, 2);
+        assert_eq!(got.len(), 2);
+        assert!(got[0].starts_with("def max_fill"), "{got:?}");
+        assert!(got[1].ends_with('…'), "a cut summary must say so: {got:?}");
+        assert!(got.iter().all(|l| l.chars().count() <= 20), "{got:?}");
+        // Short input is left alone, and empty input takes no rows at all.
+        assert_eq!(wrap_clamped("short", 20, 2), vec!["short"]);
+        assert!(wrap_clamped("   ", 20, 2).is_empty());
+    }
+
+    /// A task dir on disk, so the files tab has something real to list.
+    fn task_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tbtui-ui-test-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("instruction.md"), "Fix the thing.\n").unwrap();
+        std::fs::write(dir.join("task.toml"), "version = \"1.0\"\n").unwrap();
+        std::fs::write(dir.join("tests/test.sh"), "#!/bin/bash\npytest -q\n").unwrap();
+        dir
+    }
+
+    fn task(name: &str, summary: &str, dir: PathBuf) -> TaskMeta {
+        TaskMeta {
+            name: name.into(),
+            description: "A short description of the task.".into(),
+            summary: summary.into(),
+            difficulty: "easy".into(),
+            category: "debugging".into(),
+            tags: vec!["coding".into()],
+            expert_min: Some(5.0),
+            junior_min: Some(120.0),
+            cpus: Some(1),
+            memory_mb: Some(2048),
+            allow_internet: Some(true),
+            instruction: "Please fix the function so the tests pass.".into(),
+            dir,
+        }
+    }
+
+    fn render(app: &mut App, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let width = buf.area.width as usize;
+        buf.content
+            .chunks(width)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn app_with_task(tag: &str, summary: &str) -> App {
+        let mut app = App::new("test".into(), std::env::temp_dir().join("tbtui-jobs"), None);
+        app.tasks = vec![task("python-115", summary, task_dir(tag))];
+        app.task_sel = 1;
+        app
+    }
+
+    #[test]
+    fn the_task_list_shows_the_summary_not_just_the_id() {
+        // The whole complaint: "python-115" alone tells you nothing.
+        let mut app = app_with_task("list", "def max_fill(grid, capacity) — fix it");
+        let screen = render(&mut app, 120, 30);
+        assert!(screen.contains("python-115"), "{screen}");
+        assert!(screen.contains("def max_fill(grid, capacity)"), "{screen}");
+    }
+
+    #[test]
+    fn describe_puts_the_prose_above_the_metadata() {
+        let mut app = app_with_task("describe", "s");
+        let screen = render(&mut app, 120, 40);
+        let instruction = screen.find("instruction.md").expect("instruction rule");
+        let details = screen.find("── details").expect("details rule");
+        let complexity = screen.find("complexity").expect("complexity row");
+        assert!(instruction < details, "instruction.md must come first");
+        assert!(details < complexity, "metadata belongs under the details rule");
+        assert!(screen.contains("Please fix the function so the tests pass."), "{screen}");
+    }
+
+    #[test]
+    fn the_files_tab_lists_every_file_and_shows_the_selected_one() {
+        let mut app = app_with_task("files", "s");
+        app.detail_tab = DetailTab::Files;
+        app.focus = Focus::Detail;
+        let screen = render(&mut app, 120, 30);
+        for f in ["instruction.md", "task.toml", "tests/test.sh"] {
+            assert!(screen.contains(f), "{f} missing from the listing:\n{screen}");
+        }
+        // instruction.md sorts first, so its body is what the right pane shows.
+        assert!(screen.contains("Fix the thing."), "{screen}");
+    }
+
+    #[test]
+    fn focusing_the_detail_pane_changes_what_the_hint_offers() {
+        let mut app = app_with_task("focus", "s");
+        assert!(render(&mut app, 120, 30).contains("press f to read this pane"));
+        app.focus = Focus::Detail;
+        assert!(render(&mut app, 120, 30).contains("esc unfocus"));
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::tests_support::*;
+
+    /// Eyeball the real thing: `cargo test live_ -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a cached dataset on this machine"]
+    fn live_humanevalfix_task_list() {
+        print_live("humanevalfix");
+    }
+
+    #[test]
+    #[ignore = "needs a cached dataset on this machine"]
+    fn live_terminal_bench_task_list() {
+        print_live("terminal-bench/terminal-bench-2-1");
+    }
+}
+
+#[cfg(test)]
+mod tests_support {
+    use super::*;
+    use crate::app::{DetailTab, Focus};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    pub fn print_live(dataset: &str) {
+        let mut app = App::new(dataset.into(), std::env::temp_dir().join("tbtui-jobs"), None);
+        assert!(!app.tasks.is_empty(), "{dataset} is not cached");
+        app.task_sel = 1;
+        for (label, tab, focus) in [
+            ("describe", DetailTab::Describe, Focus::List),
+            ("files", DetailTab::Files, Focus::Detail),
+        ] {
+            app.detail_tab = tab;
+            app.focus = focus;
+            let mut terminal = Terminal::new(TestBackend::new(140, 44)).unwrap();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            let w = buf.area.width as usize;
+            println!("\n===== {dataset} / {label} =====");
+            for row in buf.content.chunks(w) {
+                println!("{}", row.iter().map(|c| c.symbol()).collect::<String>());
+            }
+        }
+    }
 }

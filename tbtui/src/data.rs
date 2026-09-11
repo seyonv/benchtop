@@ -12,6 +12,9 @@ use std::time::SystemTime;
 pub struct TaskMeta {
     pub name: String,
     pub description: String,
+    /// One-line gloss for the task list. Falls back to instruction.md when the
+    /// manifest has no description - see `derive_summary`.
+    pub summary: String,
     pub difficulty: String, // easy | medium | hard | ""
     pub category: String,
     pub tags: Vec<String>,
@@ -22,6 +25,94 @@ pub struct TaskMeta {
     pub allow_internet: Option<bool>,
     pub instruction: String,
     pub dir: PathBuf,
+}
+
+/// The opening line of a function definition, normalised, or None.
+///
+/// humanevalfix ships no `[task] description` and no docstrings, so the
+/// signature embedded in instruction.md - `def max_fill(grid, capacity)` - is
+/// the only text that tells one of its 164 tasks from another.
+fn signature_line(line: &str) -> Option<String> {
+    let t = line.trim();
+    let kw = ["def ", "fn ", "func ", "function "]
+        .into_iter()
+        .find(|k| t.starts_with(k))?;
+    let rest = &t[kw.len()..];
+    let name_end = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    if name_end == 0 || !rest[name_end..].trim_start().starts_with('(') {
+        return None;
+    }
+    Some(t.trim_end_matches([':', '{', ' ']).to_string())
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The first run of prose lines: blanks, markdown headings and code-ish lines
+/// before it are skipped, and it ends at the next blank line.
+fn first_paragraph(text: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if out.is_empty() {
+            let code_ish = t.is_empty()
+                || t.starts_with('#')
+                || line.starts_with([' ', '\t'])
+                || signature_line(line).is_some();
+            if code_ish {
+                continue;
+            }
+        } else if t.is_empty() {
+            break;
+        }
+        out.push(t);
+    }
+    collapse_ws(&out.join(" "))
+}
+
+/// The gloss shown in the task list: the manifest description when there is
+/// one, else whatever instruction.md can be made to say.
+///
+/// The signature leads rather than trails because the list column truncates
+/// from the right, and on humanevalfix the prose is the same sentence on every
+/// single task - it is the signature that has to survive the cut.
+pub fn derive_summary(description: &str, instruction: &str) -> String {
+    let described = collapse_ws(description);
+    if !described.is_empty() {
+        return described;
+    }
+    let prose = first_paragraph(instruction);
+    match instruction.lines().find_map(signature_line) {
+        Some(sig) if prose.is_empty() => sig,
+        Some(sig) => format!("{sig} — {prose}"),
+        None => prose,
+    }
+}
+
+/// `'2G'` -> 2048, `'512M'` -> 512, `'2048'` -> 2048.
+pub fn parse_size_mb(s: &str) -> Option<i64> {
+    let s = s.trim().trim_end_matches(['b', 'B', 'i']);
+    let (num, mult) = match s.chars().last()? {
+        'g' | 'G' => (&s[..s.len() - 1], 1024.0),
+        'm' | 'M' => (&s[..s.len() - 1], 1.0),
+        _ => (s, 1.0),
+    };
+    num.trim().parse::<f64>().ok().map(|n| (n * mult) as i64)
+}
+
+/// RAM the task asks for. humanevalfix writes `memory = '2G'` where
+/// terminal-bench writes `memory_mb = 2048`; both have to read as MB or the
+/// env line shows "? MB ram" on a whole benchmark.
+pub fn parse_memory_mb(env: Option<&toml::Value>) -> Option<i64> {
+    let env = env?;
+    if let Some(n) = env.get("memory_mb").and_then(|x| x.as_integer()) {
+        return Some(n);
+    }
+    let raw = env.get("memory")?;
+    raw.as_integer().or_else(|| parse_size_mb(raw.as_str()?))
 }
 
 pub fn difficulty_rank(difficulty: &str) -> u8 {
@@ -179,9 +270,11 @@ fn parse_task(dir: &Path, name: &str) -> Option<TaskMeta> {
         .iter()
         .find_map(|f| fs::read_to_string(dir.join(f)).ok())
         .unwrap_or_default();
+    let description = get_str(task, "description");
     Some(TaskMeta {
         name: name.to_string(),
-        description: get_str(task, "description"),
+        summary: derive_summary(&description, &instruction),
+        description,
         difficulty: get_str(meta, "difficulty").to_lowercase(),
         category: get_str(meta, "category"),
         tags,
@@ -190,9 +283,7 @@ fn parse_task(dir: &Path, name: &str) -> Option<TaskMeta> {
         cpus: env
             .and_then(|e| e.get("cpus"))
             .and_then(|x| x.as_integer()),
-        memory_mb: env
-            .and_then(|e| e.get("memory_mb"))
-            .and_then(|x| x.as_integer()),
+        memory_mb: parse_memory_mb(env),
         allow_internet: env
             .and_then(|e| e.get("allow_internet"))
             .and_then(|x| x.as_bool()),
@@ -203,47 +294,31 @@ fn parse_task(dir: &Path, name: &str) -> Option<TaskMeta> {
 
 // --------------------------------------------------------------- task files
 
-/// One file surfaced in a detail tab: task-relative path + contents.
-pub type NamedFile = (String, String);
-
 #[derive(Debug, Clone, Default)]
 pub struct TaskFiles {
-    pub tests: Vec<NamedFile>,
-    pub solution: Vec<NamedFile>,
-    pub environment: Vec<NamedFile>,
     pub listing: Vec<(String, u64)>, // every file in the task dir: relpath, size
 }
 
 const MAX_FILE_BYTES: u64 = 200_000;
 
-/// Load the files behind the tests / solution / env tabs. Called lazily per
-/// task and cached by the app, so cost is one task at a time.
+/// Reading order: what the task asks for, then what it declares, then the
+/// rest alphabetically.
+fn listing_rank(rel: &str) -> u8 {
+    match rel {
+        "instruction.md" | "instructions.md" | "task.md" | "prompt.md" => 0,
+        "task.toml" | "task.yaml" | "task.yml" => 1,
+        "README.md" => 2,
+        _ => 3,
+    }
+}
+
+/// Index every file in the task. Called lazily per task and cached by the app.
+/// Bodies are not read here - the files tab reads the one file it is showing.
 pub fn load_task_files(dir: &Path) -> TaskFiles {
     let mut tf = TaskFiles::default();
-    for sub in ["tests", "solution", "environment"] {
-        let bucket = match sub {
-            "tests" => &mut tf.tests,
-            "solution" => &mut tf.solution,
-            _ => &mut tf.environment,
-        };
-        collect_files(&dir.join(sub), &dir.join(sub), sub, bucket, 0);
-    }
-    // Top-level variants some tasks use instead of subdirectories.
-    for name in ["run-tests.sh", "solution.sh", "Dockerfile", "docker-compose.yaml"] {
-        let p = dir.join(name);
-        if p.is_file() {
-            let bucket = if name.contains("test") {
-                &mut tf.tests
-            } else if name.contains("solution") {
-                &mut tf.solution
-            } else {
-                &mut tf.environment
-            };
-            push_file(bucket, name.to_string(), &p);
-        }
-    }
     build_listing(dir, dir, &mut tf.listing);
-    tf.listing.sort();
+    tf.listing
+        .sort_by(|a, b| listing_rank(&a.0).cmp(&listing_rank(&b.0)).then(a.0.cmp(&b.0)));
     tf
 }
 
@@ -259,35 +334,6 @@ pub fn read_task_file(task_dir: &Path, rel: &str) -> String {
         Ok(s) => s,
         Err(_) => format!("(binary file, {size} bytes)"),
     }
-}
-
-fn collect_files(root: &Path, dir: &Path, prefix: &str, out: &mut Vec<NamedFile>, depth: u8) {
-    if depth > 3 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for p in paths {
-        if p.is_dir() {
-            collect_files(root, &p, prefix, out, depth + 1);
-        } else if let Ok(rel) = p.strip_prefix(root) {
-            push_file(out, format!("{prefix}/{}", rel.display()), &p);
-        }
-    }
-}
-
-fn push_file(out: &mut Vec<NamedFile>, name: String, path: &Path) {
-    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let body = if size > MAX_FILE_BYTES {
-        format!("({} KB - too large to show here)", size / 1024)
-    } else {
-        match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(_) => format!("(binary file, {} bytes)", size),
-        }
-    };
-    out.push((name, body));
 }
 
 fn build_listing(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) {
@@ -1142,6 +1188,7 @@ mod tests {
         TaskMeta {
             name: name.into(),
             description: String::new(),
+            summary: String::new(),
             difficulty: diff.into(),
             category: String::new(),
             tags: vec![],
@@ -1153,6 +1200,89 @@ mod tests {
             instruction: String::new(),
             dir: PathBuf::new(),
         }
+    }
+
+    /// Verbatim shape of a humanevalfix instruction.md, which is the case the
+    /// whole summary fallback exists for.
+    const HUMANEVALFIX_INSTRUCTION: &str = "\
+Please fix the function in Python__115.py such that all test cases pass.
+Environment has been set up for you to start working.
+
+# Problem Statement
+def max_fill(grid, capacity):
+    import math
+    return sum([math.floor(sum(arr)/capacity) for arr in grid])
+";
+
+    #[test]
+    fn summary_prefers_the_manifest_description() {
+        let got = derive_summary("  Implement an adaptive\n  rejection sampler. ", "ignored");
+        assert_eq!(got, "Implement an adaptive rejection sampler.");
+    }
+
+    #[test]
+    fn summary_leads_with_the_signature_when_there_is_no_description() {
+        // The prose is identical on all 164 humanevalfix tasks; the signature
+        // is the only distinguishing text, so it must come first - the list
+        // column truncates from the right.
+        let got = derive_summary("", HUMANEVALFIX_INSTRUCTION);
+        assert!(got.starts_with("def max_fill(grid, capacity)"), "{got}");
+        assert!(got.contains("Please fix the function in Python__115.py"), "{got}");
+    }
+
+    #[test]
+    fn summary_falls_back_to_the_first_prose_paragraph() {
+        let instruction = "# Heading\n\nBuild a widget that hums.\nIt must hum in C.\n\nLater prose.";
+        assert_eq!(
+            derive_summary("", instruction),
+            "Build a widget that hums. It must hum in C."
+        );
+        assert_eq!(derive_summary("", ""), "");
+    }
+
+    #[test]
+    fn summary_ignores_a_bare_def_keyword() {
+        // "define the protocol" must not be mistaken for a signature.
+        let got = derive_summary("", "define the protocol below\n");
+        assert_eq!(got, "define the protocol below");
+    }
+
+    #[test]
+    fn memory_reads_both_spellings() {
+        let toml_env = |s: &str| s.parse::<toml::Value>().expect("valid toml");
+        // terminal-bench
+        assert_eq!(parse_memory_mb(Some(&toml_env("memory_mb = 2048"))), Some(2048));
+        // humanevalfix - a string with a unit suffix, which used to read "? MB"
+        assert_eq!(parse_memory_mb(Some(&toml_env("memory = '2G'"))), Some(2048));
+        assert_eq!(parse_memory_mb(Some(&toml_env("memory = '512M'"))), Some(512));
+        assert_eq!(parse_memory_mb(Some(&toml_env("memory = '5Gi'"))), Some(5120));
+        assert_eq!(parse_memory_mb(Some(&toml_env("memory = 1024"))), Some(1024));
+        assert_eq!(parse_memory_mb(Some(&toml_env("cpus = 1"))), None);
+        assert_eq!(parse_memory_mb(None), None);
+        assert_eq!(parse_size_mb("nonsense"), None);
+    }
+
+    #[test]
+    fn listing_puts_the_instruction_and_manifest_first() {
+        let mut listing = [
+            ("tests/test.sh".to_string(), 1u64),
+            ("task.toml".to_string(), 1),
+            ("environment/Dockerfile".to_string(), 1),
+            ("instruction.md".to_string(), 1),
+            ("README.md".to_string(), 1),
+        ];
+        listing.sort_by(|a, b| listing_rank(&a.0).cmp(&listing_rank(&b.0)).then(a.0.cmp(&b.0)));
+        let names: Vec<&str> = listing.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "instruction.md",
+                "task.toml",
+                "README.md",
+                "environment/Dockerfile",
+                "tests/test.sh"
+            ]
+        );
     }
 
     #[test]
