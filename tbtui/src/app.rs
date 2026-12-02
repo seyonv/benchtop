@@ -21,14 +21,39 @@ pub enum Source {
     Verifiers,
 }
 
-/// The verifiers environment chosen from the hub. Task 8 fills and reads it.
-#[allow(dead_code)]
+/// The verifiers environment chosen from the hub: its anatomy and source
+/// once pulled, its tasks once listed.
 pub struct VfEnv {
     pub id: String,
     pub anatomy: vf::Anatomy,
     pub src: PathBuf,
+    /// `src/README.md`, read once when the environment arrives.
+    pub readme: String,
     pub tasks: vf::VfTasks,
+    /// What a background thread is doing for it, if anything.
     pub loading: Option<&'static str>,
+}
+
+/// A row of the verifiers left list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VfRow {
+    /// The environment itself, always row 0.
+    Env,
+    /// Why there are no tasks, and how to get them.
+    Hint,
+    /// An index into `VfEnv.tasks.tasks`.
+    Task(usize),
+    /// More tasks exist than were listed.
+    Truncated,
+}
+
+/// A pulled environment: its source dir and anatomy, or why not.
+type Pulled = Result<(PathBuf, vf::Anatomy), String>;
+
+/// What an environment thread sends back.
+pub enum VfLoad {
+    Opened(Pulled),
+    Tasks(vf::VfTasks),
 }
 
 /// What a hub load thread sends back: the query generation it was started
@@ -39,17 +64,39 @@ type HubResult = (u64, usize, vf::HubPage);
 pub enum DetailTab {
     Describe,
     Files,
+    Anatomy,
+    Task,
+    Command,
 }
 
-pub const DETAIL_TABS: [DetailTab; 2] = [DetailTab::Describe, DetailTab::Files];
+const HARBOR_TABS: [DetailTab; 2] = [DetailTab::Describe, DetailTab::Files];
+const VF_TABS: [DetailTab; 4] =
+    [DetailTab::Anatomy, DetailTab::Task, DetailTab::Files, DetailTab::Command];
 
 impl DetailTab {
     pub fn title(self) -> &'static str {
         match self {
             DetailTab::Describe => "describe",
             DetailTab::Files => "files",
+            DetailTab::Anatomy => "anatomy",
+            DetailTab::Task => "task",
+            DetailTab::Command => "command",
         }
     }
+}
+
+/// Where you are in the task view. Each source keeps its own, swapped on `s`,
+/// so Harbor comes back exactly as it was left.
+#[derive(Default)]
+struct ViewState {
+    task_sel: usize,
+    filter: String,
+    filter_mode: bool,
+    detail_tab: Option<DetailTab>,
+    detail_scroll: u16,
+    focus: Option<Focus>,
+    file_sel: usize,
+    file_scroll: u16,
 }
 
 /// Which pane the arrow keys drive. The task list owns them until `f` hands
@@ -82,7 +129,6 @@ pub enum Overlay {
     Help,
     Hub,
     HubSearch,
-    #[allow(dead_code)] // opened by Task 8's `i`
     Consent,
 }
 
@@ -177,6 +223,16 @@ pub struct App {
     /// The hub loader, swappable so tests run without a subprocess.
     hub_fetch: fn(&Path, &vf::HubQuery, usize) -> vf::HubPage,
     pub vf_env: Option<VfEnv>,
+    /// The anatomy row under the cursor while the anatomy tab has focus.
+    pub anatomy_sel: usize,
+    vf_rx: Option<mpsc::Receiver<(u64, VfLoad)>>,
+    /// Bumped by every environment opened; older results are dropped.
+    vf_gen: u64,
+    /// Pull and task loaders, swappable so tests run without a subprocess.
+    vf_pull: fn(&Path, &str) -> Pulled,
+    vf_tasks_fetch: fn(&Path, &str, bool) -> vf::VfTasks,
+    /// The task-view state of whichever source is not showing.
+    other_view: ViewState,
 }
 
 impl App {
@@ -243,6 +299,15 @@ impl App {
             hub_gen: 0,
             hub_fetch: vf::fetch_hub,
             vf_env: None,
+            anatomy_sel: 0,
+            vf_rx: None,
+            vf_gen: 0,
+            vf_pull: vf::pull_and_anatomy,
+            vf_tasks_fetch: vf::fetch_tasks,
+            other_view: ViewState {
+                detail_tab: Some(DetailTab::Anatomy),
+                ..ViewState::default()
+            },
         };
         if app.tasks.is_empty() {
             app.task_sel = 0;
@@ -288,6 +353,9 @@ impl App {
     }
 
     pub fn visible_rows(&self) -> usize {
+        if self.source == Source::Verifiers {
+            return self.vf_rows().len();
+        }
         self.filtered_tasks().len() + 1 // + ALL TASKS
     }
 
@@ -414,6 +482,13 @@ impl App {
                 self.receive_hub(gen, page, result);
             }
         }
+        // An environment pull or task listing arriving from its thread.
+        if let Some(rx) = &self.vf_rx {
+            if let Ok((gen, load)) = rx.try_recv() {
+                self.vf_rx = None;
+                self.receive_vf(gen, load);
+            }
+        }
         // Preflight results arriving from the background thread.
         if let Some(rx) = &self.checks_rx {
             if let Ok(checks) = rx.try_recv() {
@@ -453,11 +528,7 @@ impl App {
             Overlay::Files => self.on_key_files(key),
             Overlay::Hub => self.on_key_hub(key),
             Overlay::HubSearch => self.on_key_hub_search(key),
-            Overlay::Consent => {
-                if key.code == KeyCode::Esc {
-                    self.overlay = Overlay::None
-                }
-            }
+            Overlay::Consent => self.on_key_consent(key),
             Overlay::Help => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter => {
                     self.overlay = Overlay::None
@@ -491,7 +562,7 @@ impl App {
         // esc means "back out of where I am" before it means "quit": with the
         // detail pane focused it hands the arrow keys back to the list.
         if key.code == KeyCode::Esc
-            && self.view == View::Tasks
+            && (self.view == View::Tasks || self.source == Source::Verifiers)
             && self.focus == Focus::Detail
         {
             self.focus = Focus::List;
@@ -504,11 +575,15 @@ impl App {
                 Source::Harbor => Source::Verifiers,
                 Source::Verifiers => Source::Harbor,
             }),
-            // The Harbor views and the run wizard belong to Harbor; Task 8
-            // gives the verifiers side its own keys here.
+            // Verifiers has one view, the environment; the jobs view and the
+            // run wizard belong to Harbor.
             _ if self.source == Source::Verifiers => {
-                if key.code == KeyCode::Char('d') {
-                    self.open_hub();
+                let plain = !key.modifiers.contains(KeyModifiers::CONTROL);
+                match key.code {
+                    KeyCode::Char('d') if plain => self.open_hub(),
+                    KeyCode::Char('i') if plain => self.list_vf_tasks(),
+                    KeyCode::Tab | KeyCode::Char('v') => {}
+                    _ => self.on_key_tasks(key),
                 }
             }
             KeyCode::Tab => {
@@ -556,8 +631,8 @@ impl App {
             KeyCode::Left | KeyCode::Char('[') => return self.step_detail_tab(-1),
             KeyCode::Char(c @ '1'..='9') => {
                 let i = c as usize - '1' as usize;
-                if i < DETAIL_TABS.len() {
-                    self.detail_tab = DETAIL_TABS[i];
+                if let Some(&tab) = self.detail_tabs().get(i) {
+                    self.detail_tab = tab;
                     self.detail_scroll = 0;
                 }
                 return;
@@ -570,12 +645,14 @@ impl App {
                 return;
             }
             KeyCode::Char('F') => {
-                if self.selected_task().is_some() {
+                if self.files_owner().is_some() {
                     self.file_scroll = 0;
                     self.overlay = Overlay::Files;
                 }
                 return;
             }
+            KeyCode::Enter if self.source == Source::Verifiers => return self.vf_enter(),
+            KeyCode::Char('r') if self.source == Source::Verifiers => return,
             KeyCode::Enter | KeyCode::Char('r') => return self.start_wizard(),
             KeyCode::Char('v') => return self.open_harbor_view(),
             _ => {}
@@ -606,6 +683,13 @@ impl App {
 
     fn on_key_task_detail(&mut self, key: KeyEvent) {
         let on_files = self.detail_tab == DetailTab::Files;
+        if self.detail_tab == DetailTab::Anatomy {
+            match key.code {
+                KeyCode::Down | KeyCode::Char('j') => return self.step_anatomy(1),
+                KeyCode::Up | KeyCode::Char('k') => return self.step_anatomy(-1),
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Esc => self.focus = Focus::List,
             KeyCode::Down | KeyCode::Char('j') => {
@@ -712,12 +796,21 @@ impl App {
         }
     }
 
+    /// Whose files the files tab and the browser show, as a cache key and a
+    /// directory: the selected Harbor task, or the open verifiers environment
+    /// (the same listing whichever row is selected).
+    pub fn files_owner(&self) -> Option<(String, PathBuf)> {
+        if self.source == Source::Verifiers {
+            let env = self.vf_env.as_ref().filter(|e| e.loading != Some("pulling"))?;
+            return Some((env.id.clone(), env.src.clone()));
+        }
+        let t = self.selected_task()?;
+        Some((t.name.clone(), t.dir.clone()))
+    }
+
     /// Contents of the file selected in the browser, cached per task+file.
     pub fn browsed_file(&mut self) -> Option<(String, String)> {
-        let (task_name, dir) = {
-            let t = self.selected_task()?;
-            (t.name.clone(), t.dir.clone())
-        };
+        let (task_name, dir) = self.files_owner()?;
         let sel = self.file_sel;
         let rel = self.files_for_selected()?.listing.get(sel)?.0.clone();
         let key = format!("{task_name}\u{0}{rel}");
@@ -729,23 +822,30 @@ impl App {
         Some((rel, content))
     }
 
+    /// The detail tabs of the current source, in the order 1-4 select them.
+    pub fn detail_tabs(&self) -> &'static [DetailTab] {
+        match self.source {
+            Source::Harbor => &HARBOR_TABS,
+            Source::Verifiers => &VF_TABS,
+        }
+    }
+
     fn step_detail_tab(&mut self, dir: i32) {
-        let idx = DETAIL_TABS.iter().position(|&t| t == self.detail_tab).unwrap_or(0);
-        let n = DETAIL_TABS.len() as i32;
-        self.detail_tab = DETAIL_TABS[((idx as i32 + dir).rem_euclid(n)) as usize];
+        let tabs = self.detail_tabs();
+        let idx = tabs.iter().position(|&t| t == self.detail_tab).unwrap_or(0);
+        let n = tabs.len() as i32;
+        self.detail_tab = tabs[((idx as i32 + dir).rem_euclid(n)) as usize];
         self.detail_scroll = 0;
     }
 
     /// Files behind the tests/solution/env tabs, loaded once per task.
     pub fn files_for_selected(&mut self) -> Option<&TaskFiles> {
-        let (name, dir) = {
-            let t = self.selected_task()?;
-            (t.name.clone(), t.dir.clone())
-        };
+        let (name, dir) = self.files_owner()?;
+        let verifiers = self.source == Source::Verifiers;
         Some(
             self.files_cache
                 .entry(name)
-                .or_insert_with(|| data::load_task_files(&dir)),
+                .or_insert_with(|| data::load_task_files(&dir, verifiers)),
         )
     }
 
@@ -1082,10 +1182,27 @@ impl App {
 
     /// Harbor's state is left exactly as it is, so switching back restores it.
     pub fn switch_source(&mut self, to: Source) {
+        if to != self.source {
+            self.swap_view();
+        }
         self.source = to;
         if to == Source::Verifiers && self.hub_gen == 0 {
             self.open_hub();
         }
+    }
+
+    fn swap_view(&mut self) {
+        let o = &mut self.other_view;
+        std::mem::swap(&mut self.task_sel, &mut o.task_sel);
+        std::mem::swap(&mut self.filter, &mut o.filter);
+        std::mem::swap(&mut self.filter_mode, &mut o.filter_mode);
+        std::mem::swap(&mut self.detail_scroll, &mut o.detail_scroll);
+        std::mem::swap(&mut self.file_sel, &mut o.file_sel);
+        std::mem::swap(&mut self.file_scroll, &mut o.file_scroll);
+        let tab = o.detail_tab.replace(self.detail_tab);
+        self.detail_tab = tab.unwrap_or(DetailTab::Anatomy);
+        let focus = o.focus.replace(self.focus);
+        self.focus = focus.unwrap_or(Focus::List);
     }
 
     fn open_hub(&mut self) {
@@ -1193,17 +1310,214 @@ impl App {
         }
     }
 
-    /// Task 8 replaces this with pulling the environment and reading it.
+    /// Pull the environment (if it is not already) and read its anatomy on a
+    /// thread; `receive_vf` fills it in. Nothing of the last one survives.
     fn open_vf_env(&mut self, id: String) {
-        self.set_status(format!("opening {id} ..."));
+        let Some(py) = self.tbrun_py.clone() else {
+            return self.set_status("tbrun.py not found - verifiers browsing needs it");
+        };
+        self.overlay = Overlay::None;
+        self.set_status(format!("pulling {id} ..."));
         self.vf_env = Some(VfEnv {
-            id,
+            id: id.clone(),
             anatomy: vf::Anatomy::default(),
             src: PathBuf::new(),
+            readme: String::new(),
             tasks: vf::VfTasks::default(),
-            loading: None,
+            loading: Some("pulling"),
         });
-        self.overlay = Overlay::None;
+        self.task_sel = 0;
+        self.filter.clear();
+        self.filter_mode = false;
+        self.detail_tab = DetailTab::Anatomy;
+        self.detail_scroll = 0;
+        self.anatomy_sel = 0;
+        self.file_sel = 0;
+        self.file_scroll = 0;
+        self.focus = Focus::List;
+        let pull = self.vf_pull;
+        self.spawn_vf(move || VfLoad::Opened(pull(&py, &id)));
+    }
+
+    fn spawn_vf(&mut self, work: impl FnOnce() -> VfLoad + Send + 'static) {
+        self.vf_gen += 1;
+        let gen = self.vf_gen;
+        let (tx, rx) = mpsc::channel();
+        self.vf_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send((gen, work()));
+        });
+    }
+
+    fn receive_vf(&mut self, gen: u64, load: VfLoad) {
+        if gen != self.vf_gen {
+            return;
+        }
+        let Some(env) = self.vf_env.as_mut() else { return };
+        env.loading = None;
+        match load {
+            VfLoad::Opened(Ok((src, anatomy))) => {
+                env.readme = std::fs::read_to_string(src.join("README.md")).unwrap_or_default();
+                env.src = src;
+                env.anatomy = anatomy;
+                let msg = format!("opened {}@{}", env.id, env.anatomy.version);
+                self.detail_tab = DetailTab::Anatomy;
+                self.set_status(msg);
+            }
+            VfLoad::Opened(Err(e)) => {
+                self.vf_env = None;
+                self.set_status(e);
+                self.open_hub();
+            }
+            VfLoad::Tasks(tasks) => {
+                let msg = match &tasks.error {
+                    Some(e) => e.clone(),
+                    None => format!("{} tasks", tasks.tasks.len()),
+                };
+                env.tasks = tasks;
+                self.clamp_task_sel();
+                self.set_status(msg);
+            }
+        }
+    }
+
+    /// The left list: the environment, then its tasks (filtered on their
+    /// summary) or a hint row saying how to get them.
+    pub fn vf_rows(&self) -> Vec<VfRow> {
+        let Some(env) = &self.vf_env else { return Vec::new() };
+        let mut rows = vec![VfRow::Env];
+        if env.tasks.tasks.is_empty() {
+            rows.push(VfRow::Hint);
+            return rows;
+        }
+        let needle = self.filter.to_lowercase();
+        rows.extend(
+            env.tasks
+                .tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.summary.to_lowercase().contains(&needle))
+                .map(|(i, _)| VfRow::Task(i)),
+        );
+        if env.tasks.truncated {
+            rows.push(VfRow::Truncated);
+        }
+        rows
+    }
+
+    pub fn vf_hint(&self) -> String {
+        match &self.vf_env {
+            Some(VfEnv { loading: Some(what), .. }) => format!("{what} ..."),
+            Some(env) if !env.anatomy.generation_v1 => {
+                "old API: tasks are read-only for now".to_string()
+            }
+            _ => "i  list this environment's tasks (installs it)".to_string(),
+        }
+    }
+
+    pub fn selected_vf_task(&self) -> Option<&vf::VfTask> {
+        match self.vf_rows().get(self.task_sel) {
+            Some(VfRow::Task(i)) => self.vf_env.as_ref()?.tasks.tasks.get(*i),
+            _ => None,
+        }
+    }
+
+    /// `owner/name@version`, the exact thing consent is given for.
+    pub fn vf_slug(&self) -> Option<String> {
+        let env = self.vf_env.as_ref()?;
+        let base = env.id.split('@').next().unwrap_or(&env.id);
+        Some(format!("{base}@{}", env.anatomy.version))
+    }
+
+    /// `i`: list the tasks, asking first unless this environment is installed.
+    fn list_vf_tasks(&mut self) {
+        let Some(env) = &self.vf_env else { return };
+        if env.loading.is_some() {
+            return;
+        }
+        if !env.anatomy.generation_v1 {
+            return self.set_status("old API: tasks are read-only for now");
+        }
+        let installed = self.hub.environments.iter().any(|h| h.id == env.id && h.installed)
+            || vf::is_installed(&env.id, &env.anatomy.version);
+        if installed {
+            self.fetch_vf_tasks(false);
+        } else {
+            self.overlay = Overlay::Consent;
+        }
+    }
+
+    fn on_key_consent(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.overlay = Overlay::None,
+            KeyCode::Char('i') | KeyCode::Char('y') => {
+                self.overlay = Overlay::None;
+                self.fetch_vf_tasks(true);
+            }
+            _ => {}
+        }
+    }
+
+    fn fetch_vf_tasks(&mut self, consent: bool) {
+        let (Some(py), Some(slug)) = (self.tbrun_py.clone(), self.vf_slug()) else { return };
+        let what = if consent { "installing" } else { "reading tasks" };
+        if let Some(env) = self.vf_env.as_mut() {
+            env.loading = Some(what);
+            env.tasks = vf::VfTasks::default();
+        }
+        self.task_sel = 0;
+        self.set_status(format!("{what}: {slug} ..."));
+        let fetch = self.vf_tasks_fetch;
+        self.spawn_vf(move || VfLoad::Tasks(fetch(&py, &slug, consent)));
+    }
+
+    /// `enter`: on the anatomy tab with focus, open the row's file at its
+    /// line; on a task, point at the command that would run it.
+    fn vf_enter(&mut self) {
+        if self.focus == Focus::Detail && self.detail_tab == DetailTab::Anatomy {
+            return self.open_anatomy_row();
+        }
+        if self.selected_vf_task().is_some() {
+            self.detail_tab = DetailTab::Command;
+            self.detail_scroll = 0;
+            self.set_status(
+                "running verifiers environments arrives in the next part - the command is on this tab",
+            );
+        }
+    }
+
+    fn open_anatomy_row(&mut self) {
+        let Some(row) = self
+            .vf_env
+            .as_ref()
+            .and_then(|e| e.anatomy.rows.get(self.anatomy_sel))
+            .cloned()
+        else {
+            return;
+        };
+        let pos = self
+            .files_for_selected()
+            .and_then(|f| f.listing.iter().position(|(rel, _)| *rel == row.file));
+        match pos {
+            Some(i) => {
+                self.file_sel = i;
+                self.file_scroll = row.line.saturating_sub(3) as u16;
+                self.overlay = Overlay::Files;
+            }
+            None => self.set_status(format!("{} is not in this environment's files", row.file)),
+        }
+    }
+
+    /// ↑↓ on the anatomy tab walk the rows, then scroll the README below them.
+    fn step_anatomy(&mut self, dir: i32) {
+        let n = self.vf_env.as_ref().map_or(0, |e| e.anatomy.rows.len());
+        if dir > 0 && self.anatomy_sel + 1 < n {
+            self.anatomy_sel += 1;
+        } else if dir < 0 && self.detail_scroll == 0 {
+            self.anatomy_sel = self.anatomy_sel.saturating_sub(1);
+        } else {
+            self.scroll_detail(dir);
+        }
     }
 
     // ------------------------------------------------------------ log / view
@@ -1521,12 +1835,21 @@ mod tests {
     #[test]
     fn enter_records_the_chosen_environment_and_closes_the_hub() {
         let mut a = hub_app();
+        a.tbrun_py = Some(PathBuf::from("/fake/tbrun.py"));
+        a.vf_pull = fake_pull;
         a.on_key(key('j'));
         a.on_key(code(KeyCode::Enter));
         let id = hub_fixture().environments[1].id.clone();
         assert_eq!(a.vf_env.as_ref().map(|e| e.id.clone()), Some(id.clone()));
+        assert_eq!(a.vf_env.as_ref().and_then(|e| e.loading), Some("pulling"));
         assert_eq!(a.overlay, Overlay::None);
-        assert_eq!(a.status, format!("opening {id} ..."));
+        assert_eq!(a.status, format!("pulling {id} ..."));
+        settle_vf(&mut a);
+        let env = a.vf_env.as_ref().unwrap();
+        assert_eq!(env.anatomy.rows.len(), 9);
+        assert_eq!(env.src, testdata("v1env"));
+        assert_eq!(a.detail_tab, DetailTab::Anatomy);
+        assert_eq!(a.vf_rows()[0], VfRow::Env);
     }
 
     #[test]
@@ -1582,5 +1905,288 @@ mod tests {
         }
         assert!(!a.hub_loading, "all 18 of 18 are here; nothing more to load");
         assert_eq!(a.hub_sel, 17);
+    }
+
+    // ------------------------------------------------- verifiers environment
+
+    fn testdata(p: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/vf").join(p)
+    }
+
+    fn fixture_anatomy() -> vf::Anatomy {
+        vf::parse_anatomy(include_str!("../../testdata/vf/anatomy.json")).unwrap()
+    }
+
+    fn fixture_tasks() -> vf::VfTasks {
+        vf::parse_tasks(include_str!("../../testdata/vf/tasks.json")).unwrap()
+    }
+
+    fn fake_pull(_: &Path, id: &str) -> Result<(PathBuf, vf::Anatomy), String> {
+        if id.contains("broken") {
+            return Err(format!("{id}: pull failed"));
+        }
+        Ok((testdata("v1env"), fixture_anatomy()))
+    }
+
+    /// Says which consent it was called with, so tests can read it back.
+    fn fake_tasks(_: &Path, id: &str, consent: bool) -> vf::VfTasks {
+        let mut t = fixture_tasks();
+        t.tasks[0].summary = format!("{id} consent={consent}");
+        t
+    }
+
+    fn settle_vf(a: &mut App) {
+        let start = Instant::now();
+        while a.vf_rx.is_some() && start.elapsed() < Duration::from_secs(5) {
+            a.on_tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(a.vf_rx.is_none(), "environment load never arrived");
+    }
+
+    /// In Verifiers with the fixture environment open (v1 or legacy), with or
+    /// without its tasks, and the hub closed.
+    fn env_app(v1: bool, with_tasks: bool) -> App {
+        let mut a = hub_app();
+        a.on_key(code(KeyCode::Esc));
+        a.tbrun_py = Some(PathBuf::from("/fake/tbrun.py"));
+        a.vf_pull = fake_pull;
+        a.vf_tasks_fetch = fake_tasks;
+        let mut anatomy = fixture_anatomy();
+        anatomy.generation_v1 = v1;
+        a.vf_env = Some(VfEnv {
+            id: "seyon/mini-env".into(),
+            anatomy,
+            src: testdata("v1env"),
+            readme: String::new(),
+            tasks: if with_tasks { fixture_tasks() } else { vf::VfTasks::default() },
+            loading: None,
+        });
+        a
+    }
+
+    #[test]
+    fn verifiers_has_four_tabs_and_harbor_still_has_two() {
+        let mut a = app();
+        assert_eq!(a.detail_tabs(), [DetailTab::Describe, DetailTab::Files]);
+        a.on_key(key('s'));
+        assert_eq!(
+            a.detail_tabs(),
+            [DetailTab::Anatomy, DetailTab::Task, DetailTab::Files, DetailTab::Command]
+        );
+    }
+
+    #[test]
+    fn digit_4_selects_command_in_verifiers_and_is_ignored_in_harbor() {
+        let mut a = app();
+        a.on_key(key('4'));
+        assert_eq!(a.detail_tab, DetailTab::Describe);
+        let mut a = env_app(true, false);
+        a.on_key(key('4'));
+        assert_eq!(a.detail_tab, DetailTab::Command);
+        a.on_key(key('2'));
+        assert_eq!(a.detail_tab, DetailTab::Task);
+        a.on_key(code(KeyCode::Left));
+        assert_eq!(a.detail_tab, DetailTab::Anatomy);
+        a.on_key(code(KeyCode::Left));
+        assert_eq!(a.detail_tab, DetailTab::Command, "tabs wrap");
+    }
+
+    #[test]
+    fn enter_on_an_anatomy_row_opens_that_file_scrolled_to_its_line() {
+        let mut a = env_app(true, false);
+        a.on_key(key('f'));
+        a.on_key(key('j')); // row 1: task MiniTask, line 8
+        assert_eq!(a.anatomy_sel, 1);
+        a.on_key(code(KeyCode::Enter));
+        assert_eq!(a.overlay, Overlay::Files);
+        let listing = a.files_for_selected().unwrap().listing.clone();
+        assert_eq!(listing[a.file_sel].0, "mini_env/taskset.py");
+        assert_eq!(a.file_scroll, 5);
+    }
+
+    #[test]
+    fn arrows_walk_the_anatomy_rows_then_scroll_the_readme() {
+        let mut a = env_app(true, false);
+        a.on_key(key('f'));
+        for _ in 0..8 {
+            a.on_key(key('j'));
+        }
+        assert_eq!((a.anatomy_sel, a.detail_scroll), (8, 0));
+        a.on_key(key('j'));
+        a.on_key(key('j'));
+        assert_eq!((a.anatomy_sel, a.detail_scroll), (8, 2));
+        a.on_key(key('k'));
+        a.on_key(key('k'));
+        a.on_key(key('k'));
+        assert_eq!((a.anatomy_sel, a.detail_scroll), (7, 0));
+    }
+
+    #[test]
+    fn an_anatomy_row_whose_file_is_missing_from_the_listing_sets_a_status_and_opens_nothing() {
+        let mut a = env_app(true, false);
+        a.vf_env.as_mut().unwrap().anatomy.rows[0].file = "nope/missing.py".into();
+        a.on_key(key('f'));
+        a.on_key(code(KeyCode::Enter));
+        assert_eq!(a.overlay, Overlay::None);
+        assert!(a.status.contains("nope/missing.py"), "{}", a.status);
+    }
+
+    #[test]
+    fn enter_on_a_task_never_opens_the_harbor_wizard() {
+        let mut a = env_app(true, true);
+        a.on_key(key('j'));
+        assert_eq!(a.vf_rows()[a.task_sel], VfRow::Task(0));
+        a.on_key(code(KeyCode::Enter));
+        assert_eq!(a.overlay, Overlay::None);
+        assert_eq!(a.detail_tab, DetailTab::Command);
+        assert_eq!(
+            a.status,
+            "running verifiers environments arrives in the next part - the command is on this tab"
+        );
+        a.on_key(key('r'));
+        assert_eq!(a.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn i_on_a_legacy_environment_does_not_open_consent() {
+        let mut a = env_app(false, false);
+        a.on_key(key('i'));
+        assert_eq!(a.overlay, Overlay::None);
+        assert_eq!(a.vf_env.as_ref().unwrap().loading, None);
+        assert!(a.vf_rx.is_none());
+    }
+
+    #[test]
+    fn i_on_an_installed_environment_skips_consent() {
+        let mut a = env_app(true, false);
+        a.hub.environments[0].id = "seyon/mini-env".into();
+        a.hub.environments[0].installed = true;
+        a.on_key(key('i'));
+        assert_eq!(a.overlay, Overlay::None);
+        settle_vf(&mut a);
+        let env = a.vf_env.as_ref().unwrap();
+        assert_eq!(env.tasks.tasks[0].summary, "seyon/mini-env@0.2.0 consent=false");
+        assert_eq!(env.loading, None);
+    }
+
+    #[test]
+    fn i_then_y_installs_with_consent() {
+        let mut a = env_app(true, false);
+        a.on_key(key('i'));
+        assert_eq!(a.overlay, Overlay::Consent);
+        a.on_key(key('y'));
+        assert_eq!(a.overlay, Overlay::None);
+        assert_eq!(a.vf_env.as_ref().unwrap().loading, Some("installing"));
+        settle_vf(&mut a);
+        let env = a.vf_env.as_ref().unwrap();
+        assert_eq!(env.tasks.tasks[0].summary, "seyon/mini-env@0.2.0 consent=true");
+        assert_eq!(a.vf_rows().len(), 4, "the environment and three tasks");
+    }
+
+    #[test]
+    fn esc_on_consent_leaves_nothing_loading() {
+        let mut a = env_app(true, false);
+        a.on_key(key('i'));
+        assert_eq!(a.overlay, Overlay::Consent);
+        a.on_key(code(KeyCode::Esc));
+        assert_eq!(a.overlay, Overlay::None);
+        assert_eq!(a.vf_env.as_ref().unwrap().loading, None);
+        assert!(a.vf_rx.is_none());
+    }
+
+    #[test]
+    fn the_task_filter_matches_summaries_and_keeps_the_environment_row() {
+        let mut a = env_app(true, true);
+        assert_eq!(
+            a.vf_rows(),
+            [VfRow::Env, VfRow::Task(0), VfRow::Task(1), VfRow::Task(2)]
+        );
+        a.on_key(key('/'));
+        for c in "SUM-1".chars() {
+            a.on_key(key(c));
+        }
+        a.on_key(code(KeyCode::Enter));
+        assert_eq!(a.vf_rows(), [VfRow::Env, VfRow::Task(1)]);
+        a.vf_env.as_mut().unwrap().tasks.truncated = true;
+        assert_eq!(a.vf_rows(), [VfRow::Env, VfRow::Task(1), VfRow::Truncated]);
+    }
+
+    #[test]
+    fn a_v1_environment_without_tasks_shows_the_hint_row() {
+        let a = env_app(true, false);
+        assert_eq!(a.vf_rows(), [VfRow::Env, VfRow::Hint]);
+        assert_eq!(a.vf_hint(), "i  list this environment's tasks (installs it)");
+        let a = env_app(false, false);
+        assert_eq!(a.vf_hint(), "old API: tasks are read-only for now");
+    }
+
+    #[test]
+    fn switching_environment_resets_tab_scroll_and_file_selection() {
+        let mut a = env_app(true, true);
+        a.detail_tab = DetailTab::Command;
+        a.detail_scroll = 5;
+        a.file_sel = 2;
+        a.file_scroll = 9;
+        a.anatomy_sel = 3;
+        a.task_sel = 2;
+        a.filter = "sum".into();
+        a.focus = Focus::Detail;
+        a.on_key(code(KeyCode::Esc));
+        a.on_key(key('d'));
+        a.on_key(code(KeyCode::Enter));
+        settle_vf(&mut a);
+        assert_eq!(a.detail_tab, DetailTab::Anatomy);
+        assert_eq!(
+            (a.detail_scroll, a.file_sel, a.file_scroll, a.anatomy_sel, a.task_sel),
+            (0, 0, 0, 0, 0)
+        );
+        assert!(a.filter.is_empty());
+        assert_eq!(a.vf_env.as_ref().unwrap().id, hub_fixture().environments[0].id);
+    }
+
+    #[test]
+    fn a_failed_pull_says_why_and_reopens_the_hub() {
+        let mut a = env_app(true, false);
+        a.hub.environments[0].id = "x/broken".into();
+        a.on_key(key('d'));
+        a.on_key(code(KeyCode::Enter));
+        settle_vf(&mut a);
+        assert_eq!(a.status, "x/broken: pull failed");
+        assert_eq!(a.overlay, Overlay::Hub);
+        assert!(a.vf_env.is_none());
+    }
+
+    #[test]
+    fn a_result_for_an_environment_no_longer_open_is_dropped() {
+        let mut a = env_app(true, false);
+        a.on_key(key('d'));
+        a.on_key(code(KeyCode::Enter));
+        let old = a.vf_gen;
+        a.on_key(key('d'));
+        a.on_key(key('j'));
+        a.on_key(code(KeyCode::Enter));
+        a.receive_vf(old, VfLoad::Tasks(fixture_tasks()));
+        assert!(a.vf_env.as_ref().unwrap().tasks.tasks.is_empty());
+        assert_eq!(a.vf_env.as_ref().unwrap().id, hub_fixture().environments[1].id);
+        settle_vf(&mut a);
+    }
+
+    #[test]
+    fn switching_back_to_harbor_restores_its_tab_selection_and_filter() {
+        let mut a = app();
+        a.task_sel = 2;
+        a.on_key(key('2'));
+        a.filter = "a".into();
+        a.on_key(key('s'));
+        assert_eq!(a.detail_tab, DetailTab::Anatomy);
+        assert_eq!((a.task_sel, a.filter.as_str()), (0, ""));
+        a.on_key(code(KeyCode::Esc));
+        a.on_key(key('4'));
+        a.on_key(key('s'));
+        assert_eq!(a.detail_tab, DetailTab::Files);
+        assert_eq!((a.task_sel, a.filter.as_str()), (2, "a"));
+        a.on_key(key('s'));
+        assert_eq!(a.detail_tab, DetailTab::Command);
     }
 }

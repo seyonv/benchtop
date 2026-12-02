@@ -9,7 +9,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::app::{App, DetailTab, Focus, Overlay, Source, View, CONCURRENCY_STEPS};
+use crate::app::{App, DetailTab, Focus, Overlay, Source, VfRow, View, CONCURRENCY_STEPS};
 use crate::data::{self, JobStatus, TaskMeta};
 use crate::vf;
 
@@ -115,15 +115,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Overlay::Files => draw_files(f, app),
         Overlay::Help => draw_help(f),
         Overlay::Hub | Overlay::HubSearch => draw_hub(f, app),
-        Overlay::Consent => {}
+        Overlay::Consent => draw_consent(f, app),
     }
 }
 
 // ------------------------------------------------------------- file browser
 
 fn draw_files(f: &mut Frame, app: &mut App) {
-    let task_name = match app.selected_task() {
-        Some(t) => t.name.clone(),
+    let task_name = match app.files_owner() {
+        Some((name, _)) => name,
         None => return,
     };
     let listing = match app.files_for_selected() {
@@ -239,8 +239,10 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let key_lines: Vec<Line> = match (app.source, app.view) {
         (Source::Verifiers, _) => vec![
             hint("d", "browse the hub"),
-            hint("s", "back to harbor"),
-            hint("?", "help"),
+            hint("i", "list this environment's tasks"),
+            hint("f", "focus · enter opens a row's file"),
+            hint("←→ / 1-4", "anatomy · task · files · command"),
+            hint("s", "back to harbor · ? help"),
         ],
         (_, View::Tasks) => vec![
             hint("enter", "run this task"),
@@ -338,21 +340,11 @@ fn draw_task_detail(f: &mut Frame, app: &mut App, area: Rect, filtered: &[usize]
     let border = if focused { AQUA } else { STEEL };
 
     // Tab bar in the pane title, lazygit-style. Hidden on the ALL TASKS row.
-    let mut title_spans: Vec<Span> = Vec::new();
-    if on_task {
-        for (i, tab) in crate::app::DETAIL_TABS.iter().enumerate() {
-            let label = format!(" {}:{} ", i + 1, tab.title());
-            title_spans.push(if *tab == app.detail_tab {
-                Span::styled(label, Style::new().fg(Color::Black).bg(ORANGE).bold())
-            } else {
-                Span::styled(label, Style::new().fg(DIM))
-            });
-            title_spans.push(Span::styled("│", Style::new().fg(STEEL)));
-        }
-        title_spans.pop();
+    let title_spans = if on_task {
+        tab_bar(app)
     } else {
-        title_spans.push(Span::styled(" describe ", Style::new().fg(ORANGE).bold()));
-    }
+        vec![Span::styled(" describe ", Style::new().fg(ORANGE).bold())]
+    };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(border))
@@ -389,6 +381,21 @@ fn draw_task_detail(f: &mut Frame, app: &mut App, area: Rect, filtered: &[usize]
         Paragraph::new(text).block(block).scroll((app.detail_scroll, 0)),
         area,
     );
+}
+
+fn tab_bar(app: &App) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (i, tab) in app.detail_tabs().iter().enumerate() {
+        let label = format!(" {}:{} ", i + 1, tab.title());
+        spans.push(if *tab == app.detail_tab {
+            Span::styled(label, Style::new().fg(Color::Black).bg(ORANGE).bold())
+        } else {
+            Span::styled(label, Style::new().fg(DIM))
+        });
+        spans.push(Span::styled("│", Style::new().fg(STEEL)));
+    }
+    spans.pop();
+    spans
 }
 
 /// The bottom-title hint. Says what the pane can do right now, so `f` reads as
@@ -747,6 +754,11 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     ];
     if app.status_at.elapsed().as_secs() < 8 && !app.status.is_empty() {
         spans.push(Span::styled(app.status.clone(), Style::new().fg(YELLOW)));
+    } else if app.source == Source::Verifiers {
+        spans.push(Span::styled(
+            "↑↓ move  1-4 tabs  f focus  F files  i tasks  / filter  d hub  s harbor  ? help",
+            Style::new().fg(DIM),
+        ));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -1075,15 +1087,267 @@ fn draw_log(f: &mut Frame, app: &mut App) {
 
 // --------------------------------------------------------------- verifiers
 
-fn draw_vf_body(f: &mut Frame, app: &App, area: Rect) {
-    let text = match &app.vf_env {
-        Some(env) => format!("\n  {}", env.id),
-        None => "\n  no environment open.\n\n  press d to browse the verifiers hub.".to_string(),
+fn draw_vf_body(f: &mut Frame, app: &mut App, area: Rect) {
+    if app.vf_env.is_none() {
+        f.render_widget(
+            Paragraph::new("\n  no environment open.\n\n  press d to browse the verifiers hub.")
+                .style(Style::new().fg(WHITE))
+                .block(pane_block("verifiers".into())),
+            area,
+        );
+        return;
+    }
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(40), Constraint::Min(30)]).areas(area);
+    draw_vf_list(f, app, left);
+    draw_vf_detail(f, app, right);
+}
+
+fn draw_vf_list(f: &mut Frame, app: &App, area: Rect) {
+    let Some(env) = &app.vf_env else { return };
+    let rows = app.vf_rows();
+    let width = area.width.saturating_sub(4) as usize;
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|row| match row {
+            VfRow::Env => ListItem::new(Line::from(vec![
+                Span::styled("▶ THE ENVIRONMENT", Style::new().fg(ORANGE).bold()),
+                Span::styled(format!("  {}", env.id), Style::new().fg(DIM)),
+            ])),
+            VfRow::Hint => {
+                let mut lines = Vec::new();
+                if let Some(err) = &env.tasks.error {
+                    for l in wrap_text(err, width.max(10)) {
+                        lines.push(Line::from(Span::styled(l, Style::new().fg(RED))));
+                    }
+                }
+                lines.push(Line::from(Span::styled(app.vf_hint(), Style::new().fg(HOTKEY))));
+                ListItem::new(lines)
+            }
+            VfRow::Task(i) => {
+                let t = &env.tasks.tasks[*i];
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{:>4}  ", t.idx), Style::new().fg(DIM)),
+                    Span::styled(
+                        truncate(&t.summary, width.saturating_sub(6)),
+                        Style::new().fg(SKYBLUE),
+                    ),
+                ]))
+            }
+            VfRow::Truncated => {
+                ListItem::new(Line::from(Span::styled("first 200 shown", Style::new().fg(DIM))))
+            }
+        })
+        .collect();
+    let n_tasks = rows.iter().filter(|r| matches!(r, VfRow::Task(_))).count();
+    let mut title = format!("tasks({n_tasks})");
+    if app.filter_mode || !app.filter.is_empty() {
+        title.push_str(&format!("  /{}", app.filter));
+    }
+    if let Some(what) = env.loading {
+        title.push_str(&format!("  {what}…"));
+    }
+    let list = List::new(items)
+        .block(pane_block(title).border_style(Style::new().fg(
+            if app.focus == Focus::List { AQUA } else { STEEL },
+        )))
+        .highlight_style(selected_style())
+        .highlight_symbol("▍");
+    let mut state = ListState::default();
+    state.select(Some(app.task_sel));
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn draw_vf_detail(f: &mut Frame, app: &mut App, area: Rect) {
+    let focused = app.focus == Focus::Detail;
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(if focused { AQUA } else { STEEL }))
+        .title(Line::from(tab_bar(app)));
+    let pulling = app.vf_env.as_ref().and_then(|e| e.loading) == Some("pulling");
+    if app.detail_tab == DetailTab::Files && !pulling {
+        return draw_files_tab(f, app, area, block);
+    }
+    let wrap_w = area.width.saturating_sub(4).max(20) as usize;
+    let text = if pulling {
+        let id = app.vf_env.as_ref().map(|e| e.id.clone()).unwrap_or_default();
+        Text::from(vec![
+            Line::default(),
+            Line::from(Span::styled(
+                format!("  pulling {id} and reading its anatomy ..."),
+                Style::new().fg(DIM),
+            )),
+        ])
+    } else {
+        match app.detail_tab {
+            DetailTab::Task => vf_task_text(app, wrap_w),
+            DetailTab::Command => command_text(app, wrap_w),
+            _ => anatomy_text(app, wrap_w),
+        }
     };
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let max_scroll = text.lines.len().saturating_sub(inner_h) as u16;
+    if app.detail_scroll > max_scroll {
+        app.detail_scroll = max_scroll;
+    }
+    let verb = if app.detail_tab == DetailTab::Anatomy {
+        "↑↓ rows, then README · enter open file"
+    } else {
+        "↑↓ scroll"
+    };
+    let block = block.title_bottom(Span::styled(
+        scroll_hint(focused, app.detail_scroll, max_scroll, verb),
+        Style::new().fg(if focused { HOTKEY } else { DIM }),
+    ));
+    f.render_widget(Paragraph::new(text).block(block).scroll((app.detail_scroll, 0)), area);
+}
+
+/// The anatomy header, one line per row (file:line on the right), anything
+/// skipped, then the README. The row under the cursor is highlighted while the
+/// pane has focus.
+fn anatomy_text(app: &App, wrap_w: usize) -> Text<'static> {
+    let Some(env) = &app.vf_env else { return Text::default() };
+    let a = &env.anatomy;
+    let mut header = vec![
+        Span::styled("  ANATOMY  ", Style::new().fg(ORANGE).bold()),
+        Span::styled(app.vf_slug().unwrap_or_default(), Style::new().fg(AQUA).bold()),
+        Span::styled(
+            if a.generation_v1 { "   v1 API" } else { "   old API" },
+            Style::new().fg(if a.generation_v1 { GREEN } else { DIM }),
+        ),
+    ];
+    if let Some(req) = &a.verifiers_req {
+        header.push(Span::styled(format!("   needs {req}"), Style::new().fg(DIM)));
+    }
+    let mut lines = vec![Line::default(), Line::from(header), Line::default()];
+    let cursor = (app.focus == Focus::Detail).then_some(app.anatomy_sel);
+    for (i, row) in a.rows.iter().enumerate() {
+        let detail = if row.detail.is_empty() { String::new() } else { format!(" ({})", row.detail) };
+        let left = format!("  {:<8} {}{detail}", row.kind, row.name);
+        let right = format!("{}:{}", row.file, row.line);
+        let pad = (wrap_w + 1)
+            .saturating_sub(left.chars().count() + right.chars().count())
+            .max(2);
+        let line = if cursor == Some(i) {
+            Line::from(Span::styled(
+                format!("{left}{}{right}", " ".repeat(pad)),
+                selected_style(),
+            ))
+        } else {
+            Line::from(vec![
+                Span::styled(left, Style::new().fg(WHITE)),
+                Span::styled(format!("{}{right}", " ".repeat(pad)), Style::new().fg(SKYBLUE)),
+            ])
+        };
+        lines.push(line);
+    }
+    if !a.skipped.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("  skipped: {}", a.skipped.join(", ")),
+            Style::new().fg(DIM),
+        )));
+    }
+    lines.push(Line::default());
+    lines.push(rule("README.md", wrap_w));
+    if env.readme.trim().is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  this environment ships no README.md",
+            Style::new().fg(DIM),
+        )));
+    } else {
+        lines.extend(prose_lines(&env.readme, wrap_w, BRIGHT));
+    }
+    Text::from(lines)
+}
+
+/// The selected task's key, prompt and data; on any other row, how many tasks
+/// there are and how to get them.
+fn vf_task_text(app: &App, wrap_w: usize) -> Text<'static> {
+    let Some(env) = &app.vf_env else { return Text::default() };
+    let label = |s: &str| Span::styled(format!("  {s:<6}"), Style::new().fg(ORANGE).bold());
+    let mut lines = vec![Line::default()];
+    let Some(t) = app.selected_vf_task() else {
+        let n = env.tasks.tasks.len();
+        let count = if n == 0 {
+            "no tasks listed yet".to_string()
+        } else if env.tasks.truncated {
+            format!("{n} tasks (first 200 shown)")
+        } else {
+            format!("{n} tasks")
+        };
+        lines.push(Line::from(Span::styled(format!("  {count}"), Style::new().fg(WHITE))));
+        if n == 0 {
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                format!("  {}", app.vf_hint()),
+                Style::new().fg(HOTKEY),
+            )));
+        }
+        return Text::from(lines);
+    };
+    lines.push(Line::from(vec![label("key"), Span::styled(t.key.clone(), Style::new().fg(AQUA))]));
+    lines.push(Line::from(vec![
+        label("idx"),
+        Span::styled(t.idx.to_string(), Style::new().fg(WHITE)),
+    ]));
+    lines.push(Line::default());
+    if let Some(system) = &t.system_prompt {
+        lines.push(rule("SYSTEM", wrap_w));
+        lines.extend(prose_lines(system, wrap_w, BRIGHT));
+        lines.push(Line::default());
+    }
+    lines.push(rule("PROMPT", wrap_w));
+    lines.extend(prose_lines(&t.prompt, wrap_w, BRIGHT));
+    lines.push(Line::default());
+    lines.push(rule("DATA", wrap_w));
+    lines.extend(crate::highlight::highlight("data.json", &t.data_pretty, "  "));
+    Text::from(lines)
+}
+
+/// What a person could type for this environment, each under what it does.
+/// Commands are cut at the pane edge rather than at spaces, so a long task key
+/// is shown whole.
+fn command_text(app: &App, wrap_w: usize) -> Text<'static> {
+    let Some(env) = &app.vf_env else { return Text::default() };
+    let key = app.selected_vf_task().map(|t| t.key.as_str());
+    let mut lines = vec![Line::default()];
+    let cmds = vf::commands_for(&env.id, &env.anatomy.version, env.anatomy.generation_v1, key);
+    for (what, cmd) in cmds {
+        lines.push(Line::from(Span::styled(format!("  {what}"), Style::new().fg(DIM))));
+        let chars: Vec<char> = format!("$ {cmd}").chars().collect();
+        for part in chars.chunks(wrap_w) {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", part.iter().collect::<String>()),
+                Style::new().fg(WHITE).bold(),
+            )));
+        }
+        lines.push(Line::default());
+    }
+    Text::from(lines)
+}
+
+fn draw_consent(f: &mut Frame, app: &App) {
+    let slug = app.vf_slug().unwrap_or_default();
+    let area = overlay_area(f, 80, 9);
+    let wrap_w = area.width.saturating_sub(6).max(10) as usize;
+    let mut lines = vec![Line::default()];
+    for para in [
+        "Installing runs this environment's Python code on this Mac.".to_string(),
+        format!(
+            "You can read all of it first:  tbrun vf anatomy {slug}   or the files tab in tbrun start."
+        ),
+    ] {
+        for l in wrap_text(&para, wrap_w) {
+            lines.push(Line::from(Span::styled(format!("  {l}"), Style::new().fg(WHITE))));
+        }
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled("  i/y install   esc cancel", Style::new().fg(HOTKEY).bold())));
+    let area = overlay_area(f, 80, lines.len() as u16 + 2);
+    f.render_widget(Clear, area);
     f.render_widget(
-        Paragraph::new(text)
-            .style(Style::new().fg(WHITE))
-            .block(pane_block("verifiers".into())),
+        Paragraph::new(Text::from(lines))
+            .block(pane_block(format!("install {slug}")).border_style(Style::new().fg(ORANGE))),
         area,
     );
 }
@@ -1230,6 +1494,11 @@ fn draw_help(f: &mut Frame) {
         row("d", "browse the hub of verifiers environments"),
         row("/ o g", "search · change the sort · v1 environments only"),
         row("enter", "open the selected environment"),
+        Line::default(),
+        section("verifiers environment"),
+        row("1-4", "anatomy · task · files · command"),
+        row("f then enter", "open an anatomy row's file at its line"),
+        row("i", "list the tasks (asks before installing)"),
     ];
     let area = overlay_area(f, 64, lines.len() as u16 + 2);
     f.render_widget(Clear, area);
@@ -1466,6 +1735,125 @@ mod tests {
         );
         // A tiny terminal must not panic.
         app.tbrun_py = Some(PathBuf::from("/x/tbrun.py"));
+        render(&mut app, 30, 10);
+    }
+
+    fn testdata(p: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata/vf").join(p)
+    }
+
+    fn env_app(with_tasks: bool) -> App {
+        let mut app = hub_app();
+        app.overlay = Overlay::None;
+        app.vf_env = Some(crate::app::VfEnv {
+            id: "seyon/mini-env".into(),
+            anatomy: vf::parse_anatomy(include_str!("../../testdata/vf/anatomy.json")).unwrap(),
+            src: testdata("v1env"),
+            readme: "# Mini env\n\nAdds small numbers.".into(),
+            tasks: if with_tasks {
+                vf::parse_tasks(include_str!("../../testdata/vf/tasks.json")).unwrap()
+            } else {
+                vf::VfTasks::default()
+            },
+            loading: None,
+        });
+        app
+    }
+
+    #[test]
+    fn the_anatomy_tab_shows_the_header_rows_and_readme() {
+        let mut app = env_app(false);
+        let screen = render(&mut app, 140, 40);
+        assert!(
+            screen.contains("ANATOMY  seyon/mini-env@0.2.0   v1 API   needs verifiers>=0.3.1"),
+            "{screen}"
+        );
+        assert!(screen.contains("reward   correct (weight 0.75)"), "{screen}");
+        assert!(screen.contains("mini_env/taskset.py:15"), "{screen}");
+        assert!(screen.contains("Adds small numbers."), "{screen}");
+        assert!(screen.contains("THE ENVIRONMENT"), "{screen}");
+        assert!(screen.contains("i  list this environment's tasks (installs it)"), "{screen}");
+        assert!(screen.contains("1:anatomy"), "{screen}");
+        assert!(screen.contains("4:command"), "{screen}");
+    }
+
+    #[test]
+    fn an_environment_with_zero_anatomy_rows_renders_the_readme_only() {
+        let mut app = env_app(false);
+        app.vf_env.as_mut().unwrap().anatomy.rows.clear();
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("ANATOMY"), "{screen}");
+        assert!(screen.contains("Adds small numbers."), "{screen}");
+    }
+
+    #[test]
+    fn the_task_tab_shows_the_prompt_and_data_and_the_list_its_rows() {
+        let mut app = env_app(true);
+        app.task_sel = 2;
+        app.detail_tab = DetailTab::Task;
+        let screen = render(&mut app, 140, 40);
+        assert!(screen.contains("   1  sum-1"), "{screen}");
+        assert!(screen.contains("PROMPT"), "{screen}");
+        assert!(screen.contains("What is 1+1?"), "{screen}");
+        assert!(screen.contains("\"answer\""), "{screen}");
+        assert!(screen.contains("k1"), "{screen}");
+        app.task_sel = 0;
+        let screen = render(&mut app, 140, 40);
+        assert!(screen.contains("3 tasks"), "{screen}");
+    }
+
+    #[test]
+    fn the_command_tab_lists_described_commands() {
+        let mut app = env_app(true);
+        app.task_sel = 1;
+        app.detail_tab = DetailTab::Command;
+        let screen = render(&mut app, 140, 40);
+        assert!(screen.contains("download the source"), "{screen}");
+        assert!(screen.contains("$ prime env pull seyon/mini-env"), "{screen}");
+        assert!(screen.contains("$ vf-run mini-env --select.keys k0 -m MODEL"), "{screen}");
+    }
+
+    #[test]
+    fn the_footer_and_consent_overlay_in_verifiers() {
+        let mut app = env_app(false);
+        let screen = render(&mut app, 140, 40);
+        assert!(
+            screen.contains("↑↓ move  1-4 tabs  f focus  F files  i tasks  / filter  d hub  s harbor  ? help"),
+            "{screen}"
+        );
+        app.overlay = Overlay::Consent;
+        let screen = render(&mut app, 140, 40);
+        assert!(
+            screen.contains("Installing runs this environment's Python code on this Mac."),
+            "{screen}"
+        );
+        assert!(screen.contains("tbrun vf anatomy seyon/mini-env@0.2.0"), "{screen}");
+        assert!(screen.contains("i/y install   esc cancel"), "{screen}");
+    }
+
+    #[test]
+    fn a_tasks_error_shows_in_the_list_pane() {
+        let mut app = env_app(false);
+        app.vf_env.as_mut().unwrap().tasks.error = Some("uv: command not found".into());
+        let screen = render(&mut app, 140, 40);
+        assert!(screen.contains("uv: command not found"), "{screen}");
+    }
+
+    #[test]
+    fn a_30_column_terminal_does_not_panic() {
+        let mut app = env_app(true);
+        app.tbrun_py = Some(PathBuf::from("/x/tbrun.py"));
+        app.overlay = Overlay::Hub;
+        render(&mut app, 30, 10);
+        app.overlay = Overlay::None;
+        for tab in [DetailTab::Anatomy, DetailTab::Task, DetailTab::Command, DetailTab::Files] {
+            app.detail_tab = tab;
+            for sel in [0, 1] {
+                app.task_sel = sel;
+                render(&mut app, 30, 10);
+            }
+        }
+        app.overlay = Overlay::Consent;
         render(&mut app, 30, 10);
     }
 }

@@ -402,13 +402,23 @@ fn listing_rank(rel: &str) -> u8 {
     }
 }
 
-/// Index every file in the task. Called lazily per task and cached by the app.
+/// A verifiers environment reads from its README, then what it declares.
+fn vf_listing_rank(rel: &str) -> u8 {
+    match rel {
+        "README.md" => 0,
+        "pyproject.toml" => 1,
+        _ => 2,
+    }
+}
+
+/// Index every file in the task (or, with `verifiers`, the environment's
+/// source). Called lazily per task and cached by the app.
 /// Bodies are not read here - the files tab reads the one file it is showing.
-pub fn load_task_files(dir: &Path) -> TaskFiles {
+pub fn load_task_files(dir: &Path, verifiers: bool) -> TaskFiles {
+    let rank = if verifiers { vf_listing_rank } else { listing_rank };
     let mut tf = TaskFiles::default();
     build_listing(dir, dir, &mut tf.listing);
-    tf.listing
-        .sort_by(|a, b| listing_rank(&a.0).cmp(&listing_rank(&b.0)).then(a.0.cmp(&b.0)));
+    tf.listing.sort_by(|a, b| rank(&a.0).cmp(&rank(&b.0)).then(a.0.cmp(&b.0)));
     tf
 }
 
@@ -1418,6 +1428,25 @@ def check(max_fill):
                 "tests/test.sh"
             ]
         );
+    }
+
+    #[test]
+    fn files_listing_puts_readme_then_pyproject_first_only_for_verifiers() {
+        let dir = std::env::temp_dir().join(format!("tbtui-vf-listing-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        for f in ["README.md", "pyproject.toml", "instruction.md", "pkg/a.py"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let names = |tf: TaskFiles| tf.listing.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(
+            names(load_task_files(&dir, true)),
+            ["README.md", "pyproject.toml", "instruction.md", "pkg/a.py"]
+        );
+        assert_eq!(
+            names(load_task_files(&dir, false)),
+            ["instruction.md", "README.md", "pkg/a.py", "pyproject.toml"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
