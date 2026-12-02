@@ -6,8 +6,9 @@ harness and a model, run it, and read the score — without leaving the terminal
 ![the benchtop UI](docs/media/hero.gif)
 
 benchtop drives [Harbor](https://github.com/laude-institute/harbor), which can
-run Terminal-Bench, SWE-bench, HumanEvalFix and a few dozen others. The project
-is `benchtop`; the command you type is `tbrun`.
+run Terminal-Bench, SWE-bench, HumanEvalFix and a few dozen others, and browses
+Prime Intellect's [verifiers](https://github.com/PrimeIntellect-ai/verifiers)
+environments. The project is `benchtop`; the command you type is `tbrun`.
 
 ## Why this exists
 
@@ -111,6 +112,42 @@ The jobs view lists every run you have done with its score, and shows the same
 decoded report alongside:
 
 ![the jobs view](docs/media/jobs.gif)
+
+## Verifiers environments
+
+`tbrun start --source verifiers` (or `s` in the UI to switch source) browses the
+Prime Intellect environments hub, shows how an environment is built, and lists
+its tasks. Everything the UI does is a `tbrun vf` command whose exact external
+commands are shown as they run.
+
+The one extra requirement is `uv tool install prime`. Browsing needs no Prime
+account: nothing here logs in or calls a model.
+
+| command | does |
+|---|---|
+| `tbrun vf hub` | browse the environments hub (`--search`, `--tag`, `--sort`, `--page`, `--json`) |
+| `tbrun vf pull owner/name[@version]` | download an environment |
+| `tbrun vf anatomy owner/name[@version]` | show how an environment is built |
+| `tbrun vf install owner/name[@version]` | install an environment's dependencies |
+| `tbrun vf tasks owner/name[@version]` | list an environment's tasks (`--limit`, `--refresh`, `--json`) |
+
+Keys on the verifiers side:
+
+| key | does |
+|---|---|
+| `d` | browse the hub |
+| `/` `o` `g` | in the hub: search, change the sort, v1 environments only |
+| `enter` | in the hub: open the selected environment |
+| `1`-`4` | anatomy / task / files / command |
+| `f` then `enter` | open an anatomy row's file at its line |
+| `i` | list the tasks (asks before installing) |
+| `s` | switch source back to Harbor |
+| `?` | help |
+| `esc` `q` | close the hub / quit |
+
+Listing tasks installs the environment into its own folder under `~/.cache/benchtop/vf/` and runs its code; benchtop asks first, once per version. Pass `-y` to `vf install` or `vf tasks` to skip the question.
+
+Running environments is not built yet.
 
 ## Reading a result
 
