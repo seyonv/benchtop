@@ -212,6 +212,34 @@ class TestPull(unittest.TestCase):
                           legacy["verifiers_req"]),
                          ("legacy-env", "0.1.3", [], "verifiers>=0.1.2"))
 
+    def test_project_table_reads_fixtures(self):
+        v1 = tbvf._project_table((V1ENV / "pyproject.toml").read_text())
+        self.assertEqual(v1["name"], "mini-env")
+        self.assertEqual(v1["version"], "0.2.0")
+        self.assertEqual(v1["tags"], ["v1"])
+        self.assertEqual(v1["dependencies"], ["verifiers>=0.3.1"])
+        legacy = tbvf._project_table((LEGACYENV / "pyproject.toml").read_text())
+        self.assertEqual(legacy["version"], "0.1.3")
+        self.assertEqual(legacy["dependencies"], ["verifiers>=0.1.2"])
+        self.assertNotIn("tags", legacy)
+
+    def test_project_table_multiline_array_and_next_table(self):
+        text = (
+            '[project]\nname = \'odd\'  # trailing\nversion = "1.0"\n'
+            'dependencies = [\n  # a comment\n  "verifiers[x]>=0.3",\n'
+            '  "other",\n]\n\n'
+            '[build-system]\nrequires = ["hatchling"]\n')
+        table = tbvf._project_table(text)
+        self.assertEqual(table["name"], "odd")
+        self.assertEqual(table["dependencies"], ["verifiers[x]>=0.3", "other"])
+        self.assertNotIn("requires", table)
+
+    def test_project_meta_without_tomllib(self):
+        with mock.patch.dict(sys.modules, {"tomllib": None}):
+            meta = tbvf.project_meta(V1ENV)
+        self.assertEqual(meta["version"], "0.2.0")
+        self.assertEqual(meta["verifiers_req"], "verifiers>=0.3.1")
+
     def test_project_meta_missing_or_malformed(self):
         empty = Path(self.tmp.name) / "empty"
         empty.mkdir()

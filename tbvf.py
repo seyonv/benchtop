@@ -199,12 +199,74 @@ _VERSION = re.compile(r"[A-Za-z0-9._-]+")
 _LOWER_BOUND = re.compile(r"(>=|==|~=|>)\s*(\d+)\.(\d+)")
 
 
+_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'')
+
+
+def _strip_comment(line: str) -> str:
+    quote = None
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#":
+            return line[:i]
+    return line
+
+
+def _strings(text: str) -> list[str]:
+    return [m[1] if m[1] is not None else m[2] for m in _STRING.finditer(text)]
+
+
+def _project_table(text: str) -> dict:
+    out: dict = {}
+    in_project = False
+    pending: tuple[str, str] | None = None
+    for raw in text.splitlines():
+        line = _strip_comment(raw).strip()
+        if pending:
+            key, body = pending
+            body += " " + line
+            if "]" in _STRING.sub("", line):
+                out[key] = _strings(body)
+                pending = None
+            else:
+                pending = (key, body)
+            continue
+        if not line:
+            continue
+        if line.startswith("["):
+            if in_project:
+                break
+            in_project = line == "[project]"
+            continue
+        if not in_project or "=" not in line:
+            continue
+        key, _, value = (p.strip() for p in line.partition("="))
+        if key in ("name", "version", "description"):
+            found = _strings(value)
+            if value[:1] in "\"'" and found:
+                out[key] = found[0]
+        elif key in ("tags", "dependencies") and value.startswith("["):
+            if "]" in _STRING.sub("", value):
+                out[key] = _strings(value)
+            else:
+                pending = (key, value)
+    return out
+
+
 def project_meta(src: Path) -> dict:
-    import tomllib
     meta = {"name": "", "version": "unknown", "description": "", "tags": [],
             "verifiers_req": None}
     try:
-        project = tomllib.loads((src / "pyproject.toml").read_text()).get("project")
+        text = (src / "pyproject.toml").read_text()
+        try:
+            import tomllib
+        except ImportError:
+            project = _project_table(text)
+        else:
+            project = tomllib.loads(text).get("project")
     except (OSError, ValueError):
         return meta
     if not isinstance(project, dict):
