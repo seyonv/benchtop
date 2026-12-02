@@ -824,6 +824,7 @@ def render_overview() -> str:
     tbrun run -a {{harness}} -m {{model}}
     tbrun report [job-dir]         explain a finished or interrupted run
     tbrun agents                   which harnesses you can name
+    tbrun vf hub|pull|anatomy|install|tasks   Prime Intellect verifiers environments
     tbrun run --help               every flag
 
   EXAMPLES
@@ -1160,6 +1161,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["vf"]:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import tbvf
+        return tbvf.main(sys.argv[2:])
     args = parse_args()
     if not args.cmd:
         print(render_overview())
