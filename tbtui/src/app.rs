@@ -1429,7 +1429,9 @@ impl App {
         Some(format!("{base}@{}", env.anatomy.version))
     }
 
-    /// `i`: list the tasks, asking first unless this environment is installed.
+    /// `i`: list the tasks, asking first unless this exact version is
+    /// installed. The hub's `installed` flag is not consulted: it is not
+    /// per version, and consent is.
     fn list_vf_tasks(&mut self) {
         let Some(env) = &self.vf_env else { return };
         if env.loading.is_some() {
@@ -1438,9 +1440,7 @@ impl App {
         if !env.anatomy.generation_v1 {
             return self.set_status("old API: tasks are read-only for now");
         }
-        let installed = self.hub.environments.iter().any(|h| h.id == env.id && h.installed)
-            || vf::is_installed(&env.id, &env.anatomy.version);
-        if installed {
+        if vf::is_installed(&env.id, &env.anatomy.version) {
             self.fetch_vf_tasks(false);
         } else {
             self.overlay = Overlay::Consent;
@@ -2059,15 +2059,31 @@ mod tests {
 
     #[test]
     fn i_on_an_installed_environment_skips_consent() {
+        // The version-exact marker, under a test cache root. The id is one no
+        // other test uses, so the other tests' answers do not depend on it.
+        let root = std::env::temp_dir().join(format!("tbtui-vf-cache-{}", std::process::id()));
+        let venv = root.join("envs").join("seyon__installed-env@0.2.0").join("venv");
+        std::fs::create_dir_all(&venv).unwrap();
+        std::fs::write(venv.join(".installed"), "").unwrap();
+        std::env::set_var("BENCHTOP_VF_CACHE", &root);
         let mut a = env_app(true, false);
-        a.hub.environments[0].id = "seyon/mini-env".into();
-        a.hub.environments[0].installed = true;
+        a.vf_env.as_mut().unwrap().id = "seyon/installed-env".into();
         a.on_key(key('i'));
         assert_eq!(a.overlay, Overlay::None);
         settle_vf(&mut a);
         let env = a.vf_env.as_ref().unwrap();
-        assert_eq!(env.tasks.tasks[0].summary, "seyon/mini-env@0.2.0 consent=false");
+        assert_eq!(env.tasks.tasks[0].summary, "seyon/installed-env@0.2.0 consent=false");
         assert_eq!(env.loading, None);
+    }
+
+    #[test]
+    fn a_hub_row_flagged_installed_without_this_versions_marker_still_asks() {
+        let mut a = env_app(true, false);
+        a.hub.environments[0].id = "seyon/mini-env".into();
+        a.hub.environments[0].installed = true;
+        a.on_key(key('i'));
+        assert_eq!(a.overlay, Overlay::Consent);
+        assert!(a.vf_rx.is_none());
     }
 
     #[test]
