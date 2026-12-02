@@ -33,14 +33,19 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("tasks")
-    p.add_argument("taskset_id")
     p.add_argument("--limit", type=int, required=True)
+    p.add_argument("taskset_id")
     args = parser.parse_args(argv)
+    real_stdout = sys.stdout
+    sys.stdout = sys.stderr
     try:
-        print(json.dumps(list_tasks(args.taskset_id, args.limit), default=str))
+        result = list_tasks(args.taskset_id, args.limit)
     except BaseException:
         traceback.print_exc()
         return 1
+    finally:
+        sys.stdout = real_stdout
+    print(json.dumps(result, default=str))
     return 0
 
 

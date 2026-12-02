@@ -584,8 +584,8 @@ class TestConsentAndTasks(unittest.TestCase):
 
     def test_tasks_argv(self):
         self.assertEqual(tbvf.tasks_argv(Path("/e"), "mini-env", 5), [
-            "/e/venv/bin/python", "-I", str(tbvf.PROBE), "tasks", "mini-env",
-            "--limit", "5"])
+            "/e/venv/bin/python", "-I", str(tbvf.PROBE), "tasks",
+            "--limit", "5", "--", "mini-env"])
 
     def rows(self, **extra):
         row = {"idx": 0, "key": "k0", "name": None, "prompt": "What  is\n0+0?",
@@ -644,11 +644,120 @@ class TestConsentAndTasks(unittest.TestCase):
         self.assertEqual(result["error"], "timed out after 120s")
         self.assertFalse((self.dir / "tasks.json").exists())
 
-    def test_not_json(self):
-        self.consent()
-        result = tbvf.tasks(self.dir, 10, run=mock.Mock(return_value=_proc(0, "not json")))
+    def assert_rejected(self, stdout, code=0):
+        run = mock.Mock(return_value=_proc(code, stdout, "noise\n"))
+        result = tbvf.tasks(self.dir, 10, run=run)
         self.assertTrue(result["error"])
+        self.assertEqual(result["tasks"], [])
         self.assertFalse((self.dir / "tasks.json").exists())
+        return result
+
+    def good_row(self, **over):
+        row = {"idx": 0, "key": "k", "name": "n", "prompt": "p", "system_prompt": None,
+               "data": {}}
+        row.update(over)
+        return row
+
+    def test_hostile_output_is_rejected_and_not_cached(self):
+        self.consent()
+        deep = "[" * 100000 + "]" * 100000
+        cases = {
+            "not json": "not json",
+            "list payload": "[]",
+            "tasks not list": json.dumps({"tasks": {}}),
+            "row not object": json.dumps({"tasks": [5]}),
+            "prompt int": json.dumps({"tasks": [self.good_row(prompt=5)]}),
+            "prompt list": json.dumps({"tasks": [self.good_row(prompt=["x"])]}),
+            "idx string": json.dumps({"tasks": [self.good_row(idx="1")]}),
+            "idx bool": json.dumps({"tasks": [self.good_row(idx=True)]}),
+            "data list": json.dumps({"tasks": [self.good_row(data=[])]}),
+            "nan": '{"tasks": [{"idx": 0, "key": "k", "name": "n", "prompt": "p", '
+                   '"system_prompt": null, "data": {"x": NaN}}]}',
+            "deep": deep,
+        }
+        for label, stdout in cases.items():
+            with self.subTest(label):
+                result = self.assert_rejected(stdout)
+                self.assertEqual(result["error"], "probe printed invalid output")
+
+    def test_deeply_nested_data_is_rejected(self):
+        self.consent()
+        data = {"a": 1}
+        for _ in range(500):
+            data = {"a": data}
+        self.assert_rejected(json.dumps({"tasks": [self.good_row(data=data)]}))
+
+    def test_noisy_stdout_error_is_not_a_stderr_line(self):
+        self.consent()
+        result = self.assert_rejected("loading...\n" + self.rows())
+        self.assertEqual(result["error"], "probe printed invalid output")
+
+    def test_stderr_line_is_stripped_of_control_characters(self):
+        self.consent()
+        run = mock.Mock(return_value=_proc(1, "", "\x1b[31mBoom\x1b[0m\x07\r\n"))
+        self.assertEqual(tbvf.tasks(self.dir, 10, run=run)["error"], "Boom")
+
+    def test_rows_beyond_limit_are_dropped(self):
+        self.consent()
+        rows = [self.good_row(idx=i) for i in range(5)]
+        run = mock.Mock(return_value=_proc(0, json.dumps({"tasks": rows, "truncated": False})))
+        result = tbvf.tasks(self.dir, 2, run=run)
+        self.assertEqual(len(result["tasks"]), 2)
+        self.assertTrue(result["truncated"])
+
+    def write_cache(self, content, limit=10):
+        (self.dir / "tasks.json").write_text(
+            content if isinstance(content, str) else json.dumps(content))
+
+    def test_bad_cache_is_ignored_and_reprobed(self):
+        self.consent()
+        good = {"env": "o/mini@0.2.0", "limit": 10, "truncated": False, "error": None}
+        bad = {
+            "list": [],
+            "limit only": {"limit": 10},
+            "wrong row": dict(good, tasks=[{"idx": "x"}]),
+            "garbage": "{nope",
+            "no env": {"limit": 10, "truncated": False, "error": None, "tasks": []},
+        }
+        for label, content in bad.items():
+            with self.subTest(label):
+                self.write_cache(content)
+                run = mock.Mock(return_value=_proc(0, self.rows()))
+                result = tbvf.tasks(self.dir, 10, run=run)
+                run.assert_called_once()
+                self.assertEqual(len(result["tasks"]), 2)
+
+    def test_cache_not_served_without_consent(self):
+        self.consent()
+        tbvf.tasks(self.dir, 10, run=mock.Mock(return_value=_proc(0, self.rows())))
+        (self.dir / "consented").unlink()
+        run = mock.Mock()
+        result = tbvf.tasks(self.dir, 10, run=run)
+        self.assertIn("consent", result["error"])
+        self.assertEqual(result["tasks"], [])
+        run.assert_not_called()
+
+    def test_cache_write_failure_is_not_a_crash(self):
+        self.consent()
+        with mock.patch.object(os, "replace", side_effect=OSError("disk")):
+            result = tbvf.tasks(self.dir, 10, run=mock.Mock(return_value=_proc(0, self.rows())))
+        self.assertIsNone(result["error"])
+        self.assertFalse((self.dir / "tasks.json").exists())
+        self.assertEqual([p.name for p in self.dir.iterdir() if p.name.startswith(".tasks")], [])
+
+    def test_install_and_tasks_handlers_check_tools_even_when_cached(self):
+        cache = self.tmp / "cache"
+        target = cache / "envs" / "x__mini-env@0.2.0"
+        shutil.copytree(V1ENV, target / "src")
+        for sub in ("install", "tasks"):
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"BENCHTOP_VF_CACHE": str(cache)}), \
+                    mock.patch.object(tbvf, "tool_check", return_value="uv is not on PATH") as tc, \
+                    contextlib.redirect_stderr(err):
+                code = tbvf.main([sub, "x/mini-env", "-y"])
+            self.assertEqual(code, 1, sub)
+            tc.assert_called_once_with(("prime", "uv"))
+            self.assertFalse((target / "consented").exists(), sub)
 
     def test_legacy_is_read_only_and_runs_nothing(self):
         legacy = self.tmp / "o__old@0.1.3"

@@ -308,8 +308,7 @@ def pull(env: EnvId, *, run=subprocess.run) -> tuple[Path | None, str | None]:
         except OSError as exc:
             return None, f"could not run prime: {exc}"
         if proc.returncode != 0:
-            lines = (proc.stderr or "").strip().splitlines()
-            return None, lines[-1] if lines else f"prime exited {proc.returncode}"
+            return None, _last_line(proc.stderr, f"prime exited {proc.returncode}")
         target = env_dir(env, project_meta(incoming)["version"])
         if not (target / "src").exists():
             target.mkdir(parents=True, exist_ok=True)
@@ -320,18 +319,20 @@ def pull(env: EnvId, *, run=subprocess.run) -> tuple[Path | None, str | None]:
 
 
 def resolve_env(text: str | None, *, force_pull: bool = False,
-                tools: tuple[str, ...] = ("prime",)) -> tuple[EnvId, Path] | None:
+                tools: tuple[str, ...] = ("prime",),
+                always_check: bool = False) -> tuple[EnvId, Path] | None:
     try:
         env = parse_env_id(text or "")
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return None
     path = None if force_pull else find_env_dir(env)
-    if path is None:
+    if path is None or always_check:
         problem = tool_check(tools)
         if problem:
             print(problem, file=sys.stderr)
             return None
+    if path is None:
         path, error = pull(env)
         if error:
             print(f"error: {error}", file=sys.stderr)
@@ -529,6 +530,14 @@ MAX_DATA_CHARS = 4000
 SUMMARY_CHARS = 120
 
 
+_CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]|[\x00-\x08\x0a-\x1f\x7f]")
+
+
+def _last_line(text: str | None, fallback: str) -> str:
+    lines = [c for c in (_CONTROL.sub("", ln).strip() for ln in (text or "").splitlines()) if c]
+    return lines[-1] if lines else fallback
+
+
 def has_consent(env_dir: Path) -> bool:
     return (env_dir / "consented").exists()
 
@@ -578,8 +587,7 @@ def install(env_dir: Path, *, run=subprocess.run) -> str | None:
         else:
             if proc.returncode == 0:
                 continue
-            lines = [ln for ln in (proc.stderr or "").strip().splitlines() if ln.strip()]
-            error = lines[-1] if lines else f"{argv[0]} exited {proc.returncode}"
+            error = _last_line(proc.stderr, f"{argv[0]} exited {proc.returncode}")
         shutil.rmtree(venv, ignore_errors=True)
         return error
     (venv / ".installed").write_text("")
@@ -588,28 +596,76 @@ def install(env_dir: Path, *, run=subprocess.run) -> str | None:
 
 def tasks_argv(env_dir: Path, taskset_id: str, limit: int) -> list[str]:
     return [str(env_dir / "venv" / "bin" / "python"), "-I", str(PROBE),
-            "tasks", taskset_id, "--limit", str(limit)]
+            "tasks", "--limit", str(limit), "--", taskset_id]
 
 
-def _cut(value):
+def _cut(value, depth=0):
+    if depth > 100:
+        raise ValueError("data nested too deeply")
     if isinstance(value, str) and len(value) > MAX_DATA_CHARS:
         return value[:MAX_DATA_CHARS] + f"… (+{len(value) - MAX_DATA_CHARS} chars)"
     if isinstance(value, dict):
-        return {k: _cut(v) for k, v in value.items()}
+        return {k: _cut(v, depth + 1) for k, v in value.items()}
     if isinstance(value, list):
-        return [_cut(v) for v in value]
+        return [_cut(v, depth + 1) for v in value]
     return value
 
 
 def _task_row(row: dict) -> dict:
-    prompt = row.get("prompt")
-    name = row.get("name")
+    if not isinstance(row, dict):
+        raise ValueError("row is not an object")
+    for field in ("prompt", "system_prompt", "name", "key"):
+        if not isinstance(row.get(field), (str, type(None))):
+            raise ValueError(f"{field} is not a string")
+    idx = row.get("idx")
+    if isinstance(idx, bool) or not isinstance(idx, (int, type(None))):
+        raise ValueError("idx is not an integer")
+    if not isinstance(row.get("data"), dict):
+        raise ValueError("data is not an object")
+    prompt = row["prompt"]
+    name = row["name"]
     summary = name or " ".join((prompt or "").split())[:SUMMARY_CHARS]
     shown = {"prompt", "system_prompt", "idx", "name"}
-    data = {k: _cut(v) for k, v in (row.get("data") or {}).items() if k not in shown}
-    return {"idx": row.get("idx"), "key": row.get("key"), "name": name,
+    data = {k: _cut(v) for k, v in row["data"].items() if k not in shown}
+    return {"idx": idx, "key": row["key"], "name": name,
             "summary": summary, "prompt": prompt,
-            "system_prompt": row.get("system_prompt"), "data": data}
+            "system_prompt": row["system_prompt"], "data": data}
+
+
+def _reject_constant(name: str):
+    raise ValueError(f"non-finite number {name}")
+
+
+def _load_json(text: str):
+    return json.loads(text, parse_constant=_reject_constant)
+
+
+def _valid_cache(cached, limit: int):
+    if not isinstance(cached, dict) or cached.get("limit") != limit:
+        return None
+    rows, truncated = cached.get("tasks"), cached.get("truncated")
+    if (not isinstance(rows, list) or len(rows) > limit or not isinstance(truncated, bool)
+            or cached.get("error") is not None
+            or not isinstance(cached.get("env"), str)):
+        return None
+    try:
+        for row in rows:
+            _task_row(row)
+    except (ValueError, RecursionError):
+        return None
+    return cached
+
+
+def _write_cache(cache: Path, result: dict) -> None:
+    tmp = cache.with_name(f".tasks.json.{os.getpid()}")
+    try:
+        tmp.write_text(json.dumps(result, indent=2, allow_nan=False))
+        os.replace(tmp, cache)
+    except (OSError, ValueError):
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def tasks(env_dir: Path, limit: int = 200, *, refresh: bool = False,
@@ -626,11 +682,12 @@ def tasks(env_dir: Path, limit: int = 200, *, refresh: bool = False,
     cache = env_dir / "tasks.json"
     if cache.exists() and not refresh:
         try:
-            cached = json.loads(cache.read_text())
-            if cached.get("limit") == limit:
-                return cached
-        except (OSError, ValueError):
-            pass
+            cached = _valid_cache(json.loads(cache.read_text(), parse_constant=_reject_constant),
+                                  limit)
+        except (OSError, ValueError, RecursionError):
+            cached = None
+        if cached is not None:
+            return cached
     argv = tasks_argv(env_dir, meta["name"], limit)
     print("$ " + shlex.join(argv), file=sys.stderr)
     try:
@@ -639,21 +696,24 @@ def tasks(env_dir: Path, limit: int = 200, *, refresh: bool = False,
         result["error"] = f"timed out after {PROBE_TIMEOUT_S}s"
         return result
     except OSError as exc:
-        result["error"] = f"could not run the probe: {exc}"
+        result["error"] = f"could not run the probe: {_CONTROL.sub('', str(exc))}"
+        return result
+    if proc.returncode != 0:
+        result["error"] = _last_line(proc.stderr, f"probe exited {proc.returncode}")
         return result
     try:
-        if proc.returncode != 0:
-            raise ValueError
-        payload = json.loads(proc.stdout)
-        rows = [_task_row(r) for r in payload["tasks"]]
-        truncated = bool(payload.get("truncated"))
-    except (ValueError, KeyError, TypeError, AttributeError):
-        lines = [ln for ln in (proc.stderr or "").strip().splitlines() if ln.strip()]
-        result["error"] = lines[-1] if lines else (
-            f"probe exited {proc.returncode}" if proc.returncode else "probe printed no JSON")
+        payload = _load_json(proc.stdout)
+        if not isinstance(payload["tasks"], list):
+            raise ValueError("tasks is not a list")
+        all_rows = [_task_row(r) for r in payload["tasks"]]
+        if not isinstance(payload.get("truncated", False), bool):
+            raise ValueError("truncated is not a boolean")
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        result["error"] = "probe printed invalid output"
         return result
-    result.update(tasks=rows, truncated=truncated)
-    cache.write_text(json.dumps(result, indent=2))
+    result.update(tasks=all_rows[:limit],
+                  truncated=payload.get("truncated", False) or len(all_rows) > limit)
+    _write_cache(cache, result)
     return result
 
 
@@ -665,7 +725,7 @@ def _consent(path: Path, env: EnvId, yes: bool) -> bool:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
-    found = resolve_env(args.env, tools=("prime", "uv"))
+    found = resolve_env(args.env, tools=("prime", "uv"), always_check=True)
     if found is None or not _consent(found[1], found[0], args.yes):
         return 1
     error = install(found[1])
@@ -687,7 +747,7 @@ def format_tasks(result: dict) -> str:
 
 
 def cmd_tasks(args: argparse.Namespace) -> int:
-    found = resolve_env(args.env, tools=("prime", "uv"))
+    found = resolve_env(args.env, tools=("prime", "uv"), always_check=True)
     if found is None:
         return 1
     env, path = found
@@ -701,7 +761,7 @@ def cmd_tasks(args: argparse.Namespace) -> int:
             return 1
     result = tasks(path, args.limit, refresh=args.refresh)
     if args.json:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, indent=2, allow_nan=False))
     elif result["error"]:
         print(f"error: {result['error']}", file=sys.stderr)
     else:
