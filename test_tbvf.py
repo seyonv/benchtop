@@ -490,14 +490,216 @@ class TestAnatomy(unittest.TestCase):
         self.assertRegex(out.getvalue(), r"reward\s+correct \(weight 0\.75\)\s+mini_env/taskset\.py:\d+")
 
 
-class TestMain(unittest.TestCase):
-    def test_subcommands_are_stubs_returning_2(self):
-        for sub in ("install", "tasks"):
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                code = tbvf.main([sub, "a/b"])
-            self.assertEqual(code, 2, sub)
-            self.assertIn("not implemented", out.getvalue())
+def _proc(code=0, out="", err=""):
+    return subprocess.CompletedProcess([], code, out, err)
+
+
+class TestConsentAndTasks(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.dir = self.tmp / "o__mini@0.2.0"
+        shutil.copytree(V1ENV, self.dir / "src")
+        self.slug = "o/mini"
+
+    def consent(self):
+        tbvf.give_consent(self.dir)
+
+    def ensure(self, yes=False, answer=None, tty=True):
+        ask = mock.Mock(side_effect=answer) if isinstance(answer, BaseException) \
+            else mock.Mock(return_value=answer)
+        out = io.StringIO()
+        with mock.patch.object(sys.stdin, "isatty", return_value=tty):
+            ok = tbvf.ensure_consent(self.dir, self.slug, yes, ask=ask, out=out)
+        return ok, ask, out.getvalue()
+
+    def test_already_consented(self):
+        self.consent()
+        ok, ask, _ = self.ensure()
+        self.assertTrue(ok)
+        ask.assert_not_called()
+
+    def test_yes_flag_writes_file(self):
+        ok, ask, _ = self.ensure(yes=True)
+        self.assertTrue(ok)
+        self.assertTrue(tbvf.has_consent(self.dir))
+        ask.assert_not_called()
+
+    def test_answers(self):
+        for answer, expected in (("y", True), ("YES", True), ("N", False), ("", False)):
+            if self.dir.joinpath("consented").exists():
+                self.dir.joinpath("consented").unlink()
+            ok, ask, out = self.ensure(answer=answer)
+            self.assertEqual(ok, expected, answer)
+            self.assertEqual(tbvf.has_consent(self.dir), expected, answer)
+            ask.assert_called_once_with("Install? [y/N] ")
+            self.assertIn("tbrun vf anatomy o/mini", out)
+
+    def test_eof_and_non_tty_decline(self):
+        ok, _, _ = self.ensure(answer=EOFError())
+        self.assertFalse(ok)
+        ok, ask, _ = self.ensure(answer="y", tty=False)
+        self.assertFalse(ok)
+        ask.assert_not_called()
+        self.assertFalse(tbvf.has_consent(self.dir))
+
+    def test_install_argv(self):
+        d = Path("/e")
+        self.assertEqual(tbvf.install_argv(d), [
+            ["uv", "venv", "--python", "3.12", "/e/venv"],
+            ["uv", "pip", "install", "--python", "/e/venv/bin/python", "-e", "/e/src"]])
+
+    def test_install_failure_removes_venv(self):
+        self.consent()
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            if len(calls) == 1:
+                (self.dir / "venv").mkdir()
+                return _proc()
+            return _proc(1, "", "building\nerror: no matching distribution\n")
+        self.assertEqual(tbvf.install(self.dir, run=run), "error: no matching distribution")
+        self.assertFalse((self.dir / "venv").exists())
+
+    def test_install_twice_runs_once(self):
+        self.consent()
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            if len(calls) == 1:
+                (self.dir / "venv" / "bin").mkdir(parents=True)
+                (self.dir / "venv" / "bin" / "python").write_text("")
+            return _proc()
+        self.assertIsNone(tbvf.install(self.dir, run=run))
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(tbvf.install(self.dir, run=run))
+        self.assertEqual(len(calls), 2)
+
+    def test_install_without_consent_never_runs(self):
+        run = mock.Mock()
+        self.assertIn("consent", tbvf.install(self.dir, run=run))
+        run.assert_not_called()
+
+    def test_tasks_argv(self):
+        self.assertEqual(tbvf.tasks_argv(Path("/e"), "mini-env", 5), [
+            "/e/venv/bin/python", "-I", str(tbvf.PROBE), "tasks", "mini-env",
+            "--limit", "5"])
+
+    def rows(self, **extra):
+        row = {"idx": 0, "key": "k0", "name": None, "prompt": "What  is\n0+0?",
+               "system_prompt": None, "data": {"answer": "0"}}
+        named = dict(row, idx=1, key="k1", name="sum-1")
+        named["data"] = dict(extra) or {"answer": "1"}
+        return json.dumps({"tasks": [row, named], "truncated": False})
+
+    def test_tasks_success_and_cache(self):
+        self.consent()
+        run = mock.Mock(return_value=_proc(0, self.rows()))
+        result = tbvf.tasks(self.dir, 10, run=run)
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["env"], "o/mini@0.2.0")
+        self.assertEqual([t["summary"] for t in result["tasks"]], ["What is 0+0?", "sum-1"])
+        self.assertEqual(run.call_args[0][0], tbvf.tasks_argv(self.dir, "mini-env", 10))
+        self.assertEqual(run.call_args[1]["timeout"], 120)
+        self.assertTrue((self.dir / "tasks.json").exists())
+        again = tbvf.tasks(self.dir, 10, run=run)
+        self.assertEqual(again["tasks"], result["tasks"])
+        self.assertEqual(run.call_count, 1)
+        tbvf.tasks(self.dir, 10, refresh=True, run=run)
+        self.assertEqual(run.call_count, 2)
+
+    def test_summary_cut_to_120(self):
+        self.consent()
+        out = json.dumps({"tasks": [{"idx": 0, "key": "k", "name": None,
+                                     "prompt": "x" * 300, "system_prompt": None,
+                                     "data": {}}], "truncated": True})
+        result = tbvf.tasks(self.dir, 1, run=mock.Mock(return_value=_proc(0, out)))
+        self.assertEqual(result["tasks"][0]["summary"], "x" * 120)
+        self.assertTrue(result["truncated"])
+
+    def test_long_data_strings_cut(self):
+        self.consent()
+        out = self.rows(big="y" * 5000, small="ok", prompt="dup", idx=3)
+        result = tbvf.tasks(self.dir, 10, run=mock.Mock(return_value=_proc(0, out)))
+        data = result["tasks"][1]["data"]
+        self.assertEqual(data["big"], "y" * 4000 + "… (+1000 chars)")
+        self.assertEqual(data["small"], "ok")
+        self.assertNotIn("prompt", data)
+        self.assertNotIn("idx", data)
+
+    def test_probe_failure_has_last_stderr_line_and_no_cache(self):
+        self.consent()
+        run = mock.Mock(return_value=_proc(1, "", "Traceback\n  x\nKeyError: 'HF_TOKEN'\n\n"))
+        result = tbvf.tasks(self.dir, 10, run=run)
+        self.assertEqual(result["error"], "KeyError: 'HF_TOKEN'")
+        self.assertEqual(result["tasks"], [])
+        self.assertFalse((self.dir / "tasks.json").exists())
+
+    def test_timeout(self):
+        self.consent()
+        run = mock.Mock(side_effect=subprocess.TimeoutExpired("x", 120))
+        result = tbvf.tasks(self.dir, 10, run=run)
+        self.assertEqual(result["error"], "timed out after 120s")
+        self.assertFalse((self.dir / "tasks.json").exists())
+
+    def test_not_json(self):
+        self.consent()
+        result = tbvf.tasks(self.dir, 10, run=mock.Mock(return_value=_proc(0, "not json")))
+        self.assertTrue(result["error"])
+        self.assertFalse((self.dir / "tasks.json").exists())
+
+    def test_legacy_is_read_only_and_runs_nothing(self):
+        legacy = self.tmp / "o__old@0.1.3"
+        shutil.copytree(LEGACYENV, legacy / "src")
+        run = mock.Mock()
+        result = tbvf.tasks(legacy, 10, run=run)
+        self.assertEqual(result["error"], "old API: tasks are read-only for now")
+        self.assertEqual(result["tasks"], [])
+        run.assert_not_called()
+
+    def test_tasks_without_consent_never_runs(self):
+        run = mock.Mock()
+        result = tbvf.tasks(self.dir, 10, run=run)
+        self.assertIn("consent", result["error"])
+        run.assert_not_called()
+
+    def test_main_tasks_without_consent_never_runs(self):
+        cache = self.tmp / "cache"
+        target = cache / "envs" / "x__mini-env@0.2.0"
+        shutil.copytree(V1ENV, target / "src")
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"BENCHTOP_VF_CACHE": str(cache)}), \
+                mock.patch.object(tbvf, "tool_check", return_value=None), \
+                mock.patch.object(sys.stdin, "isatty", return_value=False), \
+                mock.patch.object(tbvf, "install") as install, \
+                mock.patch.object(tbvf, "tasks") as tasks, \
+                contextlib.redirect_stderr(err):
+            code = tbvf.main(["tasks", "x/mini-env"])
+        self.assertEqual(code, 1)
+        install.assert_not_called()
+        tasks.assert_not_called()
+        self.assertFalse((target / "consented").exists())
+
+    def test_main_tasks_text_output(self):
+        cache = self.tmp / "cache"
+        target = cache / "envs" / "x__mini-env@0.2.0"
+        shutil.copytree(V1ENV, target / "src")
+        out = io.StringIO()
+        real = tbvf.tasks
+        fake_run = mock.Mock(return_value=_proc(0, self.rows()))
+        with mock.patch.dict(os.environ, {"BENCHTOP_VF_CACHE": str(cache)}), \
+                mock.patch.object(tbvf, "tool_check", return_value=None), \
+                mock.patch.object(tbvf, "install", return_value=None), \
+                mock.patch.object(tbvf, "tasks",
+                                  side_effect=lambda *a, **k: real(*a, run=fake_run, **k)), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(out):
+            code = tbvf.main(["tasks", "x/mini-env", "-y"])
+        self.assertEqual(code, 0)
+        self.assertIn("1  sum-1", out.getvalue())
+        self.assertIn("    What  is\n    0+0?", out.getvalue())
+        self.assertTrue((target / "consented").exists())
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: "3.11"
       # tbrun has no third-party dependencies - stdlib only, by design.
-      - run: python -m unittest test_tbrun -v
+      - run: python -m unittest test_tbrun test_tbvf -v
 
   tui:
     name: tbtui (rust)

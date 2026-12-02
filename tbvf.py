@@ -77,11 +77,6 @@ def tool_check(names: tuple[str, ...] = ("prime", "uv")) -> str | None:
     return None
 
 
-def _not_implemented(args: argparse.Namespace) -> int:
-    print("not implemented")
-    return 2
-
-
 HUB_TTL_S = 3600
 
 
@@ -324,20 +319,31 @@ def pull(env: EnvId, *, run=subprocess.run) -> tuple[Path | None, str | None]:
         shutil.rmtree(incoming, ignore_errors=True)
 
 
-def cmd_pull(args: argparse.Namespace) -> int:
+def resolve_env(text: str | None, *, force_pull: bool = False,
+                tools: tuple[str, ...] = ("prime",)) -> tuple[EnvId, Path] | None:
     try:
-        env = parse_env_id(args.env or "")
+        env = parse_env_id(text or "")
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return None
+    path = None if force_pull else find_env_dir(env)
+    if path is None:
+        problem = tool_check(tools)
+        if problem:
+            print(problem, file=sys.stderr)
+            return None
+        path, error = pull(env)
+        if error:
+            print(f"error: {error}", file=sys.stderr)
+            return None
+    return env, path
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    found = resolve_env(args.env, force_pull=True)
+    if found is None:
         return 1
-    problem = tool_check(("prime",))
-    if problem:
-        print(problem, file=sys.stderr)
-        return 1
-    path, error = pull(env)
-    if error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
+    env, path = found
     meta = project_meta(path / "src")
     print(f"pulled {env.slug}@{meta['version']} -> {path}")
     print(f"generation: {generation(meta)} ({meta['verifiers_req']})")
@@ -506,32 +512,201 @@ def format_anatomy(result: dict) -> str:
 
 
 def cmd_anatomy(args: argparse.Namespace) -> int:
-    try:
-        env = parse_env_id(args.env or "")
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    found = resolve_env(args.env)
+    if found is None:
         return 1
-    path = find_env_dir(env)
-    if path is None:
-        problem = tool_check(("prime",))
-        if problem:
-            print(problem, file=sys.stderr)
-            return 1
-        path, error = pull(env)
-        if error:
-            print(f"error: {error}", file=sys.stderr)
-            return 1
-    result = write_anatomy(path)
+    result = write_anatomy(found[1])
     print(json.dumps(result, indent=2) if args.json else format_anatomy(result))
     return 0
 
 
+CONSENT_TEXT = ("Installing runs this environment's Python code on this Mac.\n"
+                "You can read all of it first:  tbrun vf anatomy {slug}   or the files tab in tbrun start.")
+NO_CONSENT = "no consent recorded for this environment"
+PROBE = Path(__file__).resolve().parent / "vf_probe.py"
+PROBE_TIMEOUT_S = 120
+MAX_DATA_CHARS = 4000
+SUMMARY_CHARS = 120
+
+
+def has_consent(env_dir: Path) -> bool:
+    return (env_dir / "consented").exists()
+
+
+def give_consent(env_dir: Path) -> None:
+    (env_dir / "consented").write_text("")
+
+
+def ensure_consent(env_dir: Path, slug: str, yes: bool, *,
+                   ask=input, out=sys.stderr) -> bool:
+    if has_consent(env_dir):
+        return True
+    if not yes:
+        if not sys.stdin.isatty():
+            return False
+        print(CONSENT_TEXT.format(slug=slug), file=out)
+        try:
+            answer = ask("Install? [y/N] ")
+        except EOFError:
+            return False
+        if answer.strip().lower() not in ("y", "yes"):
+            return False
+    give_consent(env_dir)
+    return True
+
+
+def install_argv(env_dir: Path) -> list[list[str]]:
+    venv = env_dir / "venv"
+    return [["uv", "venv", "--python", "3.12", str(venv)],
+            ["uv", "pip", "install", "--python", str(venv / "bin" / "python"),
+             "-e", str(env_dir / "src")]]
+
+
+def install(env_dir: Path, *, run=subprocess.run) -> str | None:
+    if not has_consent(env_dir):
+        return NO_CONSENT
+    venv = env_dir / "venv"
+    if (venv / "bin" / "python").exists() and (venv / ".installed").exists():
+        return None
+    shutil.rmtree(venv, ignore_errors=True)
+    for argv in install_argv(env_dir):
+        print("$ " + shlex.join(argv), file=sys.stderr)
+        try:
+            proc = run(argv, capture_output=True, text=True, timeout=1800)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            error = f"could not run {argv[0]}: {exc}"
+        else:
+            if proc.returncode == 0:
+                continue
+            lines = [ln for ln in (proc.stderr or "").strip().splitlines() if ln.strip()]
+            error = lines[-1] if lines else f"{argv[0]} exited {proc.returncode}"
+        shutil.rmtree(venv, ignore_errors=True)
+        return error
+    (venv / ".installed").write_text("")
+    return None
+
+
+def tasks_argv(env_dir: Path, taskset_id: str, limit: int) -> list[str]:
+    return [str(env_dir / "venv" / "bin" / "python"), "-I", str(PROBE),
+            "tasks", taskset_id, "--limit", str(limit)]
+
+
+def _cut(value):
+    if isinstance(value, str) and len(value) > MAX_DATA_CHARS:
+        return value[:MAX_DATA_CHARS] + f"… (+{len(value) - MAX_DATA_CHARS} chars)"
+    if isinstance(value, dict):
+        return {k: _cut(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_cut(v) for v in value]
+    return value
+
+
+def _task_row(row: dict) -> dict:
+    prompt = row.get("prompt")
+    name = row.get("name")
+    summary = name or " ".join((prompt or "").split())[:SUMMARY_CHARS]
+    shown = {"prompt", "system_prompt", "idx", "name"}
+    data = {k: _cut(v) for k, v in (row.get("data") or {}).items() if k not in shown}
+    return {"idx": row.get("idx"), "key": row.get("key"), "name": name,
+            "summary": summary, "prompt": prompt,
+            "system_prompt": row.get("system_prompt"), "data": data}
+
+
+def tasks(env_dir: Path, limit: int = 200, *, refresh: bool = False,
+          run=subprocess.run) -> dict:
+    meta = project_meta(env_dir / "src")
+    label = f"{env_dir.name.replace('__', '/', 1)}"
+    result = {"env": label, "limit": limit, "truncated": False, "error": None, "tasks": []}
+    if generation(meta) == "legacy":
+        result["error"] = "old API: tasks are read-only for now"
+        return result
+    if not has_consent(env_dir):
+        result["error"] = NO_CONSENT
+        return result
+    cache = env_dir / "tasks.json"
+    if cache.exists() and not refresh:
+        try:
+            cached = json.loads(cache.read_text())
+            if cached.get("limit") == limit:
+                return cached
+        except (OSError, ValueError):
+            pass
+    argv = tasks_argv(env_dir, meta["name"], limit)
+    print("$ " + shlex.join(argv), file=sys.stderr)
+    try:
+        proc = run(argv, capture_output=True, text=True, timeout=PROBE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        result["error"] = f"timed out after {PROBE_TIMEOUT_S}s"
+        return result
+    except OSError as exc:
+        result["error"] = f"could not run the probe: {exc}"
+        return result
+    try:
+        if proc.returncode != 0:
+            raise ValueError
+        payload = json.loads(proc.stdout)
+        rows = [_task_row(r) for r in payload["tasks"]]
+        truncated = bool(payload.get("truncated"))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        lines = [ln for ln in (proc.stderr or "").strip().splitlines() if ln.strip()]
+        result["error"] = lines[-1] if lines else (
+            f"probe exited {proc.returncode}" if proc.returncode else "probe printed no JSON")
+        return result
+    result.update(tasks=rows, truncated=truncated)
+    cache.write_text(json.dumps(result, indent=2))
+    return result
+
+
+def _consent(path: Path, env: EnvId, yes: bool) -> bool:
+    if ensure_consent(path, env.slug, yes):
+        return True
+    print("not installed: no consent (re-run with -y to agree)", file=sys.stderr)
+    return False
+
+
 def cmd_install(args: argparse.Namespace) -> int:
-    return _not_implemented(args)
+    found = resolve_env(args.env, tools=("prime", "uv"))
+    if found is None or not _consent(found[1], found[0], args.yes):
+        return 1
+    error = install(found[1])
+    if error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print(f"installed -> {found[1] / 'venv'}")
+    return 0
+
+
+def format_tasks(result: dict) -> str:
+    rows = result["tasks"]
+    lines = [f"{r['idx']}  {r['summary']}" for r in rows]
+    if rows and rows[0]["prompt"]:
+        lines += [""] + ["    " + ln for ln in rows[0]["prompt"].splitlines()]
+    suffix = " (more exist)" if result["truncated"] else ""
+    lines.append(f"{len(rows)} tasks{suffix}")
+    return "\n".join(lines)
 
 
 def cmd_tasks(args: argparse.Namespace) -> int:
-    return _not_implemented(args)
+    found = resolve_env(args.env, tools=("prime", "uv"))
+    if found is None:
+        return 1
+    env, path = found
+    legacy = generation(project_meta(path / "src")) == "legacy"
+    if not legacy:
+        if not _consent(path, env, args.yes):
+            return 1
+        error = install(path)
+        if error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+    result = tasks(path, args.limit, refresh=args.refresh)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    elif result["error"]:
+        print(f"error: {result['error']}", file=sys.stderr)
+    else:
+        print(format_tasks(result))
+    return 1 if result["error"] and not legacy else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -553,8 +728,13 @@ def build_parser() -> argparse.ArgumentParser:
             ("tasks", cmd_tasks, "list an environment's tasks")):
         p = sub.add_parser(name, help=help_)
         p.add_argument("env", nargs="?", help="owner/name[@version]")
-        if name == "anatomy":
+        if name in ("anatomy", "tasks"):
             p.add_argument("--json", action="store_true")
+        if name in ("install", "tasks"):
+            p.add_argument("-y", "--yes", action="store_true")
+        if name == "tasks":
+            p.add_argument("--limit", type=int, default=200)
+            p.add_argument("--refresh", action="store_true")
         p.set_defaults(func=func)
     return parser
 
