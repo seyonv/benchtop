@@ -1,4 +1,3 @@
-#![allow(dead_code)] // Task 7 removes this once the UI uses the module.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,6 +16,7 @@ pub struct HubEnv {
     pub description: String,
     pub version: String,
     pub stars: u64,
+    #[allow(dead_code)] // parsed for completeness; the hub row does not show it
     pub tags: Vec<String>,
     pub generation: Generation,
     pub pulled: bool,
@@ -27,12 +27,14 @@ pub struct HubEnv {
 pub struct HubPage {
     pub total: usize,
     pub page: usize,
+    #[allow(dead_code)] // parsed for completeness; paging uses `page` and `total`
     pub per_page: usize,
     pub environments: Vec<HubEnv>,
     pub cached_age_s: Option<u64>,
     pub error: Option<String>,
 }
 
+#[allow(dead_code)] // read by Task 8
 #[derive(Debug, Clone)]
 pub struct AnatomyRow {
     pub kind: String,
@@ -42,6 +44,7 @@ pub struct AnatomyRow {
     pub line: usize,
 }
 
+#[allow(dead_code)] // read by Task 8
 #[derive(Debug, Clone, Default)]
 pub struct Anatomy {
     pub version: String,
@@ -51,6 +54,7 @@ pub struct Anatomy {
     pub skipped: Vec<String>,
 }
 
+#[allow(dead_code)] // read by Task 8
 #[derive(Debug, Clone)]
 pub struct VfTask {
     pub idx: usize,
@@ -61,6 +65,7 @@ pub struct VfTask {
     pub data_pretty: String,
 }
 
+#[allow(dead_code)] // read by Task 8
 #[derive(Debug, Clone, Default)]
 pub struct VfTasks {
     pub tasks: Vec<VfTask>,
@@ -143,6 +148,7 @@ pub fn parse_hub(json: &str) -> Result<HubPage, String> {
     })
 }
 
+#[allow(dead_code)] // read by Task 8
 pub fn parse_anatomy(json: &str) -> Result<Anatomy, String> {
     let v = parse_object(json)?;
     let rows = v
@@ -169,6 +175,7 @@ pub fn parse_anatomy(json: &str) -> Result<Anatomy, String> {
     })
 }
 
+#[allow(dead_code)] // read by Task 8
 pub fn parse_tasks(json: &str) -> Result<VfTasks, String> {
     let v = parse_object(json)?;
     let tasks = v
@@ -225,6 +232,7 @@ pub fn hub_args(q: &HubQuery, page: usize) -> Vec<String> {
     args
 }
 
+#[allow(dead_code)] // read by Task 8
 fn tasks_args(id: &str, consent: bool) -> Vec<String> {
     let mut args = vec!["tasks".to_string(), id.to_string(), "--json".to_string()];
     if consent {
@@ -261,6 +269,7 @@ pub fn fetch_hub(tbrun_py: &Path, q: &HubQuery, page: usize) -> HubPage {
     }
 }
 
+#[allow(dead_code)] // read by Task 8
 pub fn pull_and_anatomy(tbrun_py: &Path, id: &str) -> Result<(PathBuf, Anatomy), String> {
     let args = vec!["anatomy".to_string(), id.to_string(), "--json".to_string()];
     let anatomy = parse_anatomy(&run_vf(tbrun_py, &args)?)?;
@@ -270,6 +279,7 @@ pub fn pull_and_anatomy(tbrun_py: &Path, id: &str) -> Result<(PathBuf, Anatomy),
     Ok((dir, anatomy))
 }
 
+#[allow(dead_code)] // read by Task 8
 pub fn fetch_tasks(tbrun_py: &Path, id: &str, consent: bool) -> VfTasks {
     match run_vf(tbrun_py, &tasks_args(id, consent)).and_then(|s| parse_tasks(&s)) {
         Ok(t) => t,
@@ -308,6 +318,7 @@ fn env_dir_in(root: &Path, id: &str, version: &str) -> Option<PathBuf> {
     Some(root.join("envs").join(format!("{owner}__{name}@{version}")))
 }
 
+#[allow(dead_code)] // read by Task 8
 pub fn src_dir(id: &str, version: &str) -> Option<PathBuf> {
     env_dir_in(&cache_root(), id, version).map(|d| d.join("src"))
 }
@@ -317,6 +328,7 @@ fn is_installed_in(root: &Path, id: &str, version: &str) -> bool {
         .is_some_and(|d| d.join("venv").join(".installed").exists())
 }
 
+#[allow(dead_code)] // read by Task 8
 pub fn is_installed(id: &str, version: &str) -> bool {
     is_installed_in(&cache_root(), id, version)
 }
@@ -332,6 +344,7 @@ fn shell_word(s: &str) -> String {
     }
 }
 
+#[allow(dead_code)] // read by Task 8
 pub fn commands_for(
     id: &str,
     _version: &str,

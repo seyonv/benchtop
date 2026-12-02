@@ -1,7 +1,7 @@
 //! App state and key handling. Rendering lives in ui.rs, IO in data.rs.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
@@ -12,6 +12,28 @@ use crate::data::{
     self, AuthSnapshot, Check, DatasetInfo, HarnessInfo, JobRow, ModelChoice, RunSpec,
     RunningJob, TaskFiles, TaskMeta,
 };
+use crate::vf;
+
+/// Which world the UI is browsing: Harbor benchmarks or verifiers environments.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Source {
+    Harbor,
+    Verifiers,
+}
+
+/// The verifiers environment chosen from the hub. Task 8 fills and reads it.
+#[allow(dead_code)]
+pub struct VfEnv {
+    pub id: String,
+    pub anatomy: vf::Anatomy,
+    pub src: PathBuf,
+    pub tasks: vf::VfTasks,
+    pub loading: Option<&'static str>,
+}
+
+/// What a hub load thread sends back: the query generation it was started
+/// under, the page number, and the page.
+type HubResult = (u64, usize, vf::HubPage);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DetailTab {
@@ -58,6 +80,10 @@ pub enum Overlay {
     Log,
     Files,
     Help,
+    Hub,
+    HubSearch,
+    #[allow(dead_code)] // opened by Task 8's `i`
+    Consent,
 }
 
 pub struct Pending {
@@ -137,6 +163,20 @@ pub struct App {
     pub status: String,
     pub status_at: Instant,
     last_jobs_refresh: Instant,
+
+    // verifiers
+    pub source: Source,
+    /// Rows accumulated across every page loaded for the current query.
+    pub hub: vf::HubPage,
+    pub hub_query: vf::HubQuery,
+    pub hub_sel: usize,
+    pub hub_loading: bool,
+    hub_rx: Option<mpsc::Receiver<HubResult>>,
+    /// Bumped by every reload; a result started under an older one is dropped.
+    hub_gen: u64,
+    /// The hub loader, swappable so tests run without a subprocess.
+    hub_fetch: fn(&Path, &vf::HubQuery, usize) -> vf::HubPage,
+    pub vf_env: Option<VfEnv>,
 }
 
 impl App {
@@ -194,6 +234,15 @@ impl App {
             status: String::new(),
             status_at: Instant::now(),
             last_jobs_refresh: Instant::now() - Duration::from_secs(60),
+            source: Source::Harbor,
+            hub: vf::HubPage::default(),
+            hub_query: vf::HubQuery::default(),
+            hub_sel: 0,
+            hub_loading: false,
+            hub_rx: None,
+            hub_gen: 0,
+            hub_fetch: vf::fetch_hub,
+            vf_env: None,
         };
         if app.tasks.is_empty() {
             app.task_sel = 0;
@@ -358,6 +407,13 @@ impl App {
                 }
             }
         }
+        // A page of the verifiers hub arriving from the background thread.
+        if let Some(rx) = &self.hub_rx {
+            if let Ok((gen, page, result)) = rx.try_recv() {
+                self.hub_rx = None;
+                self.receive_hub(gen, page, result);
+            }
+        }
         // Preflight results arriving from the background thread.
         if let Some(rx) = &self.checks_rx {
             if let Ok(checks) = rx.try_recv() {
@@ -395,6 +451,13 @@ impl App {
             Overlay::Confirm => self.on_key_confirm(key),
             Overlay::Log => self.on_key_log(key),
             Overlay::Files => self.on_key_files(key),
+            Overlay::Hub => self.on_key_hub(key),
+            Overlay::HubSearch => self.on_key_hub_search(key),
+            Overlay::Consent => {
+                if key.code == KeyCode::Esc {
+                    self.overlay = Overlay::None
+                }
+            }
             Overlay::Help => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter => {
                     self.overlay = Overlay::None
@@ -437,6 +500,17 @@ impl App {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             KeyCode::Char('?') => self.overlay = Overlay::Help,
+            KeyCode::Char('s') => self.switch_source(match self.source {
+                Source::Harbor => Source::Verifiers,
+                Source::Verifiers => Source::Harbor,
+            }),
+            // The Harbor views and the run wizard belong to Harbor; Task 8
+            // gives the verifiers side its own keys here.
+            _ if self.source == Source::Verifiers => {
+                if key.code == KeyCode::Char('d') {
+                    self.open_hub();
+                }
+            }
             KeyCode::Tab => {
                 self.view = match self.view {
                     View::Tasks => {
@@ -1004,6 +1078,134 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------- verifiers
+
+    /// Harbor's state is left exactly as it is, so switching back restores it.
+    pub fn switch_source(&mut self, to: Source) {
+        self.source = to;
+        if to == Source::Verifiers && self.hub_gen == 0 {
+            self.open_hub();
+        }
+    }
+
+    fn open_hub(&mut self) {
+        self.overlay = Overlay::Hub;
+        if self.hub_gen == 0 {
+            self.reload_hub();
+        }
+    }
+
+    /// Start over from page 1 for the current query.
+    fn reload_hub(&mut self) {
+        self.hub_gen += 1;
+        self.hub = vf::HubPage::default();
+        self.hub_sel = 0;
+        self.hub_rx = None;
+        self.hub_loading = false;
+        self.load_hub_page(1);
+    }
+
+    /// `vf::fetch_hub` blocks on a subprocess, so it runs on a thread and
+    /// lands in `on_tick`.
+    fn load_hub_page(&mut self, page: usize) {
+        let Some(py) = self.tbrun_py.clone() else { return };
+        let (tx, rx) = mpsc::channel();
+        self.hub_rx = Some(rx);
+        self.hub_loading = true;
+        let (gen, query, fetch) = (self.hub_gen, self.hub_query.clone(), self.hub_fetch);
+        std::thread::spawn(move || {
+            let _ = tx.send((gen, page, fetch(&py, &query, page)));
+        });
+    }
+
+    fn receive_hub(&mut self, gen: u64, page: usize, result: vf::HubPage) {
+        if gen != self.hub_gen {
+            return;
+        }
+        self.hub_loading = false;
+        if page <= 1 {
+            self.hub = result;
+        } else if result.error.is_some() {
+            self.hub.error = result.error;
+        } else {
+            self.hub.environments.extend(result.environments);
+            self.hub.total = result.total;
+            self.hub.page = result.page;
+            self.hub.cached_age_s = result.cached_age_s;
+            self.hub.error = None;
+        }
+        self.maybe_load_more();
+    }
+
+    fn maybe_load_more(&mut self) {
+        let n = self.hub.environments.len();
+        let near_end = n.saturating_sub(self.hub_sel + 1) <= 5;
+        if near_end && n < self.hub.total && !self.hub_loading && self.hub.error.is_none() {
+            self.load_hub_page(self.hub.page + 1);
+        }
+    }
+
+    fn on_key_hub(&mut self, key: KeyEvent) {
+        let last = self.hub.environments.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc => self.overlay = Overlay::None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.hub_sel = (self.hub_sel + 1).min(last);
+                self.maybe_load_more();
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.hub_sel = self.hub_sel.saturating_sub(1),
+            KeyCode::Char('/') => {
+                self.input = self.hub_query.search.clone();
+                self.overlay = Overlay::HubSearch;
+            }
+            KeyCode::Char('o') => {
+                self.hub_query.sort = (self.hub_query.sort + 1) % vf::SORTS.len();
+                self.reload_hub();
+            }
+            KeyCode::Char('g') => {
+                self.hub_query.v1_only = !self.hub_query.v1_only;
+                self.reload_hub();
+            }
+            KeyCode::Enter => {
+                if let Some(env) = self.hub.environments.get(self.hub_sel) {
+                    let id = env.id.clone();
+                    self.open_vf_env(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The search is typed into `input` and only becomes the query on enter.
+    fn on_key_hub_search(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.overlay = Overlay::Hub,
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char(c) => self.input.push(c),
+            KeyCode::Enter => {
+                self.hub_query.search = self.input.trim().to_string();
+                self.overlay = Overlay::Hub;
+                self.reload_hub();
+            }
+            _ => {}
+        }
+    }
+
+    /// Task 8 replaces this with pulling the environment and reading it.
+    fn open_vf_env(&mut self, id: String) {
+        self.set_status(format!("opening {id} ..."));
+        self.vf_env = Some(VfEnv {
+            id,
+            anatomy: vf::Anatomy::default(),
+            src: PathBuf::new(),
+            tasks: vf::VfTasks::default(),
+            loading: None,
+        });
+        self.overlay = Overlay::None;
+    }
+
     // ------------------------------------------------------------ log / view
 
     fn on_key_log(&mut self, key: KeyEvent) {
@@ -1175,5 +1377,210 @@ mod tests {
         a.on_key(key('/'));
         a.on_key(key('a'));
         assert_eq!((a.detail_scroll, a.file_scroll), (0, 0));
+    }
+
+    fn hub_fixture() -> vf::HubPage {
+        vf::parse_hub(include_str!("../../testdata/vf/hub.json")).unwrap()
+    }
+
+    /// In Verifiers with the hub open on the six fixture rows.
+    fn hub_app() -> App {
+        let mut a = app();
+        a.on_key(key('s'));
+        a.hub = hub_fixture();
+        a.hub_sel = 0;
+        a
+    }
+
+    #[test]
+    fn s_switches_source_and_leaves_harbor_state_alone() {
+        let mut a = app();
+        a.filter = "a".into();
+        a.task_sel = 2;
+        a.on_key(key('s'));
+        assert_eq!(a.source, Source::Verifiers);
+        assert_eq!(a.overlay, Overlay::Hub, "the first switch opens the hub");
+        a.on_key(code(KeyCode::Esc));
+        a.on_key(key('s'));
+        assert_eq!(a.source, Source::Harbor);
+        assert_eq!(a.overlay, Overlay::None);
+        assert_eq!(a.task_sel, 2);
+        assert_eq!(a.filter, "a");
+        assert_eq!(a.dataset, "test-dataset");
+        assert_eq!(a.tasks.len(), 3);
+        // The second switch to Verifiers does not reopen the hub on its own.
+        a.on_key(key('s'));
+        assert_eq!(a.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn d_opens_the_hub_in_verifiers_and_the_dataset_picker_in_harbor() {
+        let mut a = app();
+        a.on_key(key('d'));
+        assert_eq!(a.overlay, Overlay::Dataset);
+        a.on_key(code(KeyCode::Esc));
+        a.on_key(key('s'));
+        a.on_key(code(KeyCode::Esc));
+        assert_eq!(a.overlay, Overlay::None);
+        a.on_key(key('d'));
+        assert_eq!(a.overlay, Overlay::Hub);
+    }
+
+    #[test]
+    fn hub_arrows_move_and_clamp_at_both_ends() {
+        let mut a = hub_app();
+        a.on_key(code(KeyCode::Up));
+        assert_eq!(a.hub_sel, 0);
+        for _ in 0..10 {
+            a.on_key(key('j'));
+        }
+        assert_eq!(a.hub_sel, 5);
+        a.on_key(key('k'));
+        assert_eq!(a.hub_sel, 4);
+        a.on_key(code(KeyCode::Down));
+        assert_eq!(a.hub_sel, 5);
+    }
+
+    #[test]
+    fn g_toggles_v1_only_and_resets_selection_to_the_top() {
+        let mut a = hub_app();
+        a.hub_sel = 3;
+        a.on_key(key('g'));
+        assert!(a.hub_query.v1_only);
+        assert_eq!(a.hub_sel, 0);
+        assert!(a.hub.environments.is_empty(), "a reload clears the old rows");
+        a.on_key(key('g'));
+        assert!(!a.hub_query.v1_only);
+    }
+
+    #[test]
+    fn o_cycles_through_all_four_sorts_and_wraps() {
+        let mut a = hub_app();
+        let mut seen = vec![a.hub_query.sort];
+        for _ in 0..4 {
+            a.on_key(key('o'));
+            seen.push(a.hub_query.sort);
+        }
+        assert_eq!(seen, [0, 1, 2, 3, 0]);
+        assert_eq!(a.overlay, Overlay::Hub);
+    }
+
+    #[test]
+    fn search_text_is_committed_on_enter_and_discarded_on_esc() {
+        let mut a = hub_app();
+        a.on_key(key('/'));
+        assert_eq!(a.overlay, Overlay::HubSearch);
+        for c in "mathx".chars() {
+            a.on_key(key(c));
+        }
+        a.on_key(code(KeyCode::Backspace));
+        assert_eq!(a.hub_query.search, "", "nothing is committed while typing");
+        a.on_key(code(KeyCode::Enter));
+        assert_eq!(a.hub_query.search, "math");
+        assert_eq!(a.overlay, Overlay::Hub);
+        a.on_key(key('/'));
+        for c in "code".chars() {
+            a.on_key(key(c));
+        }
+        a.on_key(code(KeyCode::Esc));
+        assert_eq!(a.hub_query.search, "math");
+        assert_eq!(a.overlay, Overlay::Hub);
+    }
+
+    #[test]
+    fn s_while_typing_a_filter_types_the_letter_instead_of_switching() {
+        let mut a = app();
+        a.on_key(key('/'));
+        a.on_key(key('s'));
+        assert_eq!(a.filter, "s");
+        assert_eq!(a.source, Source::Harbor);
+    }
+
+    #[test]
+    fn a_stale_hub_result_for_an_old_query_is_dropped() {
+        let mut a = hub_app();
+        let old = a.hub_gen;
+        a.on_key(key('o'));
+        assert_ne!(a.hub_gen, old);
+        a.receive_hub(old, 1, hub_fixture());
+        assert!(a.hub.environments.is_empty(), "a result for the old sort must not land");
+        a.receive_hub(a.hub_gen, 1, hub_fixture());
+        assert_eq!(a.hub.environments.len(), 6);
+    }
+
+    #[test]
+    fn empty_hub_with_an_error_does_not_panic_on_enter() {
+        let mut a = hub_app();
+        a.hub = vf::HubPage { error: Some("prime not found".into()), ..Default::default() };
+        a.on_key(code(KeyCode::Down));
+        a.on_key(code(KeyCode::Enter));
+        assert!(a.vf_env.is_none());
+        assert_eq!(a.overlay, Overlay::Hub);
+    }
+
+    #[test]
+    fn enter_records_the_chosen_environment_and_closes_the_hub() {
+        let mut a = hub_app();
+        a.on_key(key('j'));
+        a.on_key(code(KeyCode::Enter));
+        let id = hub_fixture().environments[1].id.clone();
+        assert_eq!(a.vf_env.as_ref().map(|e| e.id.clone()), Some(id.clone()));
+        assert_eq!(a.overlay, Overlay::None);
+        assert_eq!(a.status, format!("opening {id} ..."));
+    }
+
+    #[test]
+    fn without_tbrun_py_the_hub_loads_nothing() {
+        let a = hub_app();
+        assert!(a.tbrun_py.is_none());
+        assert!(!a.hub_loading);
+        assert!(a.hub_rx.is_none());
+    }
+
+    fn fake_fetch(_: &Path, _: &vf::HubQuery, page: usize) -> vf::HubPage {
+        let mut p = hub_fixture();
+        p.total = 18;
+        p.page = page;
+        for e in &mut p.environments {
+            e.id = format!("{}-p{page}", e.id);
+        }
+        p
+    }
+
+    fn settle(a: &mut App) {
+        let start = Instant::now();
+        while a.hub_loading && start.elapsed() < Duration::from_secs(5) {
+            a.on_tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!a.hub_loading, "hub load never arrived");
+    }
+
+    #[test]
+    fn nearing_the_end_loads_the_next_page_and_appends_it() {
+        let mut a = app();
+        a.tbrun_py = Some(PathBuf::from("/fake/tbrun.py"));
+        a.hub_fetch = fake_fetch;
+        a.on_key(key('s'));
+        assert!(a.hub_loading);
+        settle(&mut a);
+        // Six rows with the cursor on row 0 is already within 5 of the end,
+        // so page 2 follows page 1 without a key press; then it stops.
+        assert_eq!(a.hub.environments.len(), 12);
+        assert!(a.hub.environments[6].id.ends_with("-p2"));
+        for _ in 0..5 {
+            a.on_key(key('j'));
+        }
+        assert!(!a.hub_loading, "row 5 of 12 is 6 from the end");
+        a.on_key(key('j'));
+        assert!(a.hub_loading, "row 6 of 12 is within 5 of the end");
+        settle(&mut a);
+        assert_eq!(a.hub.environments.len(), 18);
+        assert_eq!(a.hub_sel, 6);
+        for _ in 0..20 {
+            a.on_key(key('j'));
+        }
+        assert!(!a.hub_loading, "all 18 of 18 are here; nothing more to load");
+        assert_eq!(a.hub_sel, 17);
     }
 }

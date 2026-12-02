@@ -942,7 +942,7 @@ def cmd_menu(args: argparse.Namespace) -> int:
             continue
         if choice == "0":
             return cmd_start(argparse.Namespace(
-                dataset=dataset, jobs_dir=args.jobs_dir))
+                dataset=dataset, jobs_dir=args.jobs_dir, source="harbor"))
         if choice == "1":
             return cmd_run(argparse.Namespace(
                 dataset=dataset, agent="oracle", model=None,
@@ -1020,7 +1020,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     return subprocess.call([str(binary),
                             "--dataset", args.dataset,
                             "--jobs-dir", args.jobs_dir,
-                            "--tbrun", str(Path(__file__).resolve())])
+                            "--tbrun", str(Path(__file__).resolve()),
+                            "--source", args.source])
 
 
 # ---------------------------------------------------------------------- main
@@ -1129,6 +1130,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     start = sub.add_parser("start", help="full-screen UI - browse, pick, run")
     start.add_argument("-d", "--dataset", default=DEFAULT_DATASET)
     start.add_argument("-o", "--jobs-dir", default=DEFAULT_JOBS_DIR)
+    start.add_argument("--source", choices=["harbor", "verifiers"], default="harbor",
+                       help="what to browse first (press s in the UI to switch)")
     start.set_defaults(func=cmd_start)
 
     menu = sub.add_parser("menu", help="interactive - pick from a list")

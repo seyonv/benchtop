@@ -9,8 +9,9 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::app::{App, DetailTab, Focus, Overlay, View, CONCURRENCY_STEPS};
+use crate::app::{App, DetailTab, Focus, Overlay, Source, View, CONCURRENCY_STEPS};
 use crate::data::{self, JobStatus, TaskMeta};
+use crate::vf;
 
 // ------------------------------------------------------------------- theme
 
@@ -82,9 +83,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     .areas(f.area());
 
     draw_header(f, app, header);
-    match app.view {
-        View::Tasks => draw_tasks(f, app, body),
-        View::Jobs => draw_jobs(f, app, body),
+    match (app.source, app.view) {
+        (Source::Verifiers, _) => draw_vf_body(f, app, body),
+        (_, View::Tasks) => draw_tasks(f, app, body),
+        (_, View::Jobs) => draw_jobs(f, app, body),
     }
     draw_footer(f, app, footer);
 
@@ -112,6 +114,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Overlay::Log => draw_log(f, app),
         Overlay::Files => draw_files(f, app),
         Overlay::Help => draw_help(f),
+        Overlay::Hub | Overlay::HubSearch => draw_hub(f, app),
+        Overlay::Consent => {}
     }
 }
 
@@ -196,7 +200,20 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let label = |s: &str| Span::styled(format!("{s:<10}"), Style::new().fg(ORANGE).bold());
     let value = |s: String| Span::styled(s, Style::new().fg(WHITE));
     let n_running = app.running.len();
+    let source = |s: Source, name: &str| {
+        if app.source == s {
+            Span::styled(format!(" {name} "), Style::new().fg(Color::Black).bg(ORANGE).bold())
+        } else {
+            Span::styled(format!(" {name} "), Style::new().fg(DIM))
+        }
+    };
     let info_lines = vec![
+        Line::from(vec![
+            label("Source:"),
+            source(Source::Harbor, "HARBOR"),
+            Span::styled("|", Style::new().fg(STEEL)),
+            source(Source::Verifiers, "VERIFIERS"),
+        ]),
         // No <d> hint here: the info column is narrow and a long dataset name
         // truncates it to "<d> ch". The key column carries it in full.
         Line::from(vec![label("Dataset:"), value(app.dataset.clone())]),
@@ -219,8 +236,13 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!(" {d}"), Style::new().fg(DIM)),
         ])
     };
-    let key_lines: Vec<Line> = match app.view {
-        View::Tasks => vec![
+    let key_lines: Vec<Line> = match (app.source, app.view) {
+        (Source::Verifiers, _) => vec![
+            hint("d", "browse the hub"),
+            hint("s", "back to harbor"),
+            hint("?", "help"),
+        ],
+        (_, View::Tasks) => vec![
             hint("enter", "run this task"),
             hint("f", if app.focus == Focus::Detail {
                 "back to the task list"
@@ -232,7 +254,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             hint("d", "change benchmark"),
             hint("tab", "jobs view · ? help"),
         ],
-        View::Jobs => vec![
+        (_, View::Jobs) => vec![
             hint("enter/l", "tail live log"),
             hint("v", "harbor view (browser)"),
             hint("tab", "tasks view"),
@@ -714,9 +736,10 @@ fn draw_jobs(f: &mut Frame, app: &mut App, area: Rect) {
 // ------------------------------------------------------------------ footer
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
-    let crumb = match app.view {
-        View::Tasks => " tasks ",
-        View::Jobs => " jobs ",
+    let crumb = match (app.source, app.view) {
+        (Source::Verifiers, _) => " verifiers ",
+        (_, View::Tasks) => " tasks ",
+        (_, View::Jobs) => " jobs ",
     };
     let mut spans = vec![
         Span::styled(crumb, Style::new().fg(Color::Black).bg(AQUA).bold()),
@@ -1050,6 +1073,116 @@ fn draw_log(f: &mut Frame, app: &mut App) {
     );
 }
 
+// --------------------------------------------------------------- verifiers
+
+fn draw_vf_body(f: &mut Frame, app: &App, area: Rect) {
+    let text = match &app.vf_env {
+        Some(env) => format!("\n  {}", env.id),
+        None => "\n  no environment open.\n\n  press d to browse the verifiers hub.".to_string(),
+    };
+    f.render_widget(
+        Paragraph::new(text)
+            .style(Style::new().fg(WHITE))
+            .block(pane_block("verifiers".into())),
+        area,
+    );
+}
+
+fn hub_title(app: &App) -> String {
+    let sort = vf::SORTS.get(app.hub_query.sort).copied().unwrap_or(vf::SORTS[0]);
+    let scope = if app.hub_query.v1_only { "v1 only" } else { "all" };
+    format!(
+        "VERIFIERS · hub · {} environments · sort: {sort} · {scope}",
+        app.hub.total
+    )
+}
+
+fn hub_row(e: &vf::HubEnv, width: usize) -> ListItem<'static> {
+    let (gen, gen_color) = match e.generation {
+        vf::Generation::V1 => ("v1", GREEN),
+        vf::Generation::Legacy => ("legacy", DIM),
+    };
+    let flags: Vec<&str> = [(e.pulled, "pulled"), (e.installed, "installed")]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, name)| *name)
+        .collect();
+    ListItem::new(vec![
+        Line::from(vec![
+            Span::styled(format!("★{:>3} ", e.stars), Style::new().fg(YELLOW)),
+            Span::styled(format!("{:<40}", truncate(&e.id, 40)), Style::new().fg(AQUA).bold()),
+            Span::styled(format!(" v{:<8} ", truncate(&e.version, 8)), Style::new().fg(WHITE)),
+            Span::styled(format!("{gen:<6} "), Style::new().fg(gen_color)),
+            Span::styled(flags.join(" · "), Style::new().fg(MAGENTA)),
+        ]),
+        Line::from(Span::styled(
+            format!("     {}", truncate(&e.description, width.saturating_sub(6))),
+            Style::new().fg(DIM),
+        )),
+    ])
+}
+
+fn draw_hub(f: &mut Frame, app: &App) {
+    let area = overlay_area(f, 92, f.area().height.saturating_sub(4));
+    f.render_widget(Clear, area);
+    let block = pane_block(hub_title(app))
+        .border_style(Style::new().fg(AQUA))
+        .title_bottom(Span::styled(
+            " / search  o sort  g v1 only  enter open  esc close ",
+            Style::new().fg(DIM),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [list_area, status_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+
+    if app.tbrun_py.is_none() {
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                "  tbrun.py not found - verifiers browsing needs it",
+                Style::new().fg(RED).bold(),
+            )),
+            list_area,
+        );
+        return;
+    }
+
+    let width = list_area.width as usize;
+    let items: Vec<ListItem> = app.hub.environments.iter().map(|e| hub_row(e, width)).collect();
+    let empty = items.is_empty();
+    let list = List::new(items)
+        .highlight_style(selected_style())
+        .highlight_symbol("▍");
+    let mut state = ListState::default();
+    state.select((!empty).then_some(app.hub_sel));
+    f.render_stateful_widget(list, list_area, &mut state);
+
+    let status = if app.overlay == Overlay::HubSearch {
+        Line::from(vec![
+            Span::styled("  / ", Style::new().fg(ORANGE).bold()),
+            Span::styled(app.input.clone(), Style::new().fg(WHITE).bold()),
+            Span::styled("█", Style::new().fg(AQUA)),
+            Span::styled("   enter search, esc cancel", Style::new().fg(DIM)),
+        ])
+    } else if let Some(err) = &app.hub.error {
+        Line::from(Span::styled(format!("  {err}"), Style::new().fg(RED)))
+    } else {
+        let mut parts = Vec::new();
+        if !app.hub_query.search.is_empty() {
+            parts.push(format!("search: {}", app.hub_query.search));
+        }
+        parts.push(format!("{} of {} shown", app.hub.environments.len(), app.hub.total));
+        if app.hub_loading {
+            parts.push("loading…".to_string());
+        }
+        if let Some(age) = app.hub.cached_age_s {
+            parts.push(format!("cached {}m ago", age / 60));
+        }
+        Line::from(Span::styled(format!("  {}", parts.join(" · ")), Style::new().fg(DIM)))
+    };
+    f.render_widget(Paragraph::new(status), status_area);
+}
+
 fn draw_help(f: &mut Frame) {
     let row = |k: &str, d: &str| {
         Line::from(vec![
@@ -1064,6 +1197,7 @@ fn draw_help(f: &mut Frame) {
         Line::default(),
         section("everywhere"),
         row("tab", "switch tasks ⇄ jobs"),
+        row("s", "switch source: harbor ⇄ verifiers"),
         row("?", "this help"),
         row("q / esc", "quit (running jobs keep running)"),
         Line::default(),
@@ -1091,6 +1225,11 @@ fn draw_help(f: &mut Frame) {
         row("enter", "choose / confirm"),
         row("esc", "one step back"),
         row("◀▶", "adjust parallelism on the confirm screen"),
+        Line::default(),
+        section("verifiers hub"),
+        row("d", "browse the hub of verifiers environments"),
+        row("/ o g", "search · change the sort · v1 environments only"),
+        row("enter", "open the selected environment"),
     ];
     let area = overlay_area(f, 64, lines.len() as u16 + 2);
     f.render_widget(Clear, area);
@@ -1285,6 +1424,49 @@ mod tests {
         assert!(render(&mut app, 120, 30).contains("press f to read this pane"));
         app.focus = Focus::Detail;
         assert!(render(&mut app, 120, 30).contains("esc unfocus"));
+    }
+
+    fn hub_app() -> App {
+        let mut app = app_with_task("hub", "s");
+        app.switch_source(crate::app::Source::Verifiers);
+        app.hub = crate::vf::parse_hub(include_str!("../../testdata/vf/hub.json")).unwrap();
+        app
+    }
+
+    #[test]
+    fn the_hub_shows_its_title_rows_and_header_switch() {
+        let mut app = hub_app();
+        app.tbrun_py = Some(PathBuf::from("/x/tbrun.py"));
+        app.hub.cached_age_s = Some(180);
+        let screen = render(&mut app, 120, 40);
+        assert!(
+            screen.contains("VERIFIERS · hub · 1968 environments · sort: stars · all"),
+            "{screen}"
+        );
+        assert!(screen.contains("hud/hud-text-2048"), "{screen}");
+        assert!(screen.contains("Text-based 2048 game"), "{screen}");
+        assert!(screen.contains("legacy"), "{screen}");
+        assert!(screen.contains("cached 3m ago"), "{screen}");
+        assert!(screen.contains("HARBOR | VERIFIERS"), "{screen}");
+        assert!(screen.contains("/ search  o sort  g v1 only  enter open  esc close"), "{screen}");
+    }
+
+    #[test]
+    fn the_hub_error_is_its_last_line_and_a_missing_tbrun_py_is_said() {
+        let mut app = hub_app();
+        app.tbrun_py = Some(PathBuf::from("/x/tbrun.py"));
+        app.hub.error = Some("prime: command not found".into());
+        let screen = render(&mut app, 120, 40);
+        assert!(screen.contains("prime: command not found"), "{screen}");
+        app.tbrun_py = None;
+        let screen = render(&mut app, 120, 40);
+        assert!(
+            screen.contains("tbrun.py not found - verifiers browsing needs it"),
+            "{screen}"
+        );
+        // A tiny terminal must not panic.
+        app.tbrun_py = Some(PathBuf::from("/x/tbrun.py"));
+        render(&mut app, 30, 10);
     }
 }
 
