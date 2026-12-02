@@ -9,6 +9,7 @@ mod app;
 mod data;
 mod highlight;
 mod ui;
+mod vf;
 
 use std::path::PathBuf;
 use std::time::Duration;

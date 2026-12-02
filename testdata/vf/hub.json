@@ -1,0 +1,105 @@
+{
+ "total": 1968,
+ "page": 1,
+ "per_page": 6,
+ "environments": [
+  {
+   "id": "hud/hud-text-2048",
+   "description": "Text-based 2048 game for training agents to reach target tiles through strategic moves",
+   "version": "0.1.0",
+   "stars": 33,
+   "updated": "2026-04-20T23:22:57.605000",
+   "tags": [
+    "game",
+    "strategy",
+    "text",
+    "2048"
+   ],
+   "generation": "legacy",
+   "pulled": false,
+   "installed": false
+  },
+  {
+   "id": "zapier/AutomationBench",
+   "description": "Evaluates AI agents on realistic, multi-step business workflows across 47 simulated SaaS tools.",
+   "version": "1.0.7",
+   "stars": 30,
+   "updated": "2026-09-16T18:50:17.888000",
+   "tags": [
+    "tool-use",
+    "multi-turn",
+    "business-workflows",
+    "eval"
+   ],
+   "generation": "legacy",
+   "pulled": false,
+   "installed": false
+  },
+  {
+   "id": "arcee-ai/ifeval",
+   "description": "IFEval single-turn chat environment using RLVR-IFeval with JSON constraint rewards. Heavily inspired by and incorporates a lot of Allen AI's RLVR c...",
+   "version": "0.1.1",
+   "stars": 27,
+   "updated": "2026-04-21T06:47:23.112000",
+   "tags": [
+    "ifeval",
+    "single-turn",
+    "rlvr",
+    "chat",
+    "constraints",
+    "none-reasoning",
+    "train",
+    "eval"
+   ],
+   "generation": "legacy",
+   "pulled": false,
+   "installed": false
+  },
+  {
+   "id": "primeintellect/general-agent",
+   "description": "Self-growing tool-use tasks (solver) scored by DB-hash + verify(db).",
+   "version": "0.1.0",
+   "stars": 19,
+   "updated": "2026-09-16T18:49:21.003000",
+   "tags": [
+    "multi-turn",
+    "tool-use",
+    "agentic",
+    "v1"
+   ],
+   "generation": "v1",
+   "pulled": true,
+   "installed": true
+  },
+  {
+   "id": "aarush/vf-openbench",
+   "description": "Environment for single-turn tasks in OpenBench",
+   "version": "0.1.0",
+   "stars": 17,
+   "updated": "2026-04-20T23:23:19.431000",
+   "tags": [],
+   "generation": "legacy",
+   "pulled": false,
+   "installed": false
+  },
+  {
+   "id": "salty-duck/MAPP",
+   "description": "Multi-Agent Path Planning Environment for reinforcement learning research",
+   "version": "0.1.0",
+   "stars": 17,
+   "updated": "2025-09-14T16:43:52.231000",
+   "tags": [
+    "multi-agent",
+    "path-planning",
+    "reinforcement-learning",
+    "train",
+    "eval"
+   ],
+   "generation": "legacy",
+   "pulled": false,
+   "installed": false
+  }
+ ],
+ "cached_age_s": null,
+ "error": null
+}

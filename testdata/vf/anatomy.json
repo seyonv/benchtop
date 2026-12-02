@@ -1,0 +1,75 @@
+{
+ "id_hint": "mini-env",
+ "version": "0.2.0",
+ "generation": "v1",
+ "verifiers_req": "verifiers>=0.3.1",
+ "exports": [
+  "MiniTaskset"
+ ],
+ "rows": [
+  {
+   "kind": "taskset",
+   "name": "MiniTaskset",
+   "detail": "",
+   "file": "mini_env/taskset.py",
+   "line": 26
+  },
+  {
+   "kind": "task",
+   "name": "MiniTask",
+   "detail": "",
+   "file": "mini_env/taskset.py",
+   "line": 8
+  },
+  {
+   "kind": "data",
+   "name": "MiniData",
+   "detail": "",
+   "file": "mini_env/taskset.py",
+   "line": 4
+  },
+  {
+   "kind": "config",
+   "name": "MiniConfig",
+   "detail": "",
+   "file": "mini_env/taskset.py",
+   "line": 22
+  },
+  {
+   "kind": "reward",
+   "name": "correct",
+   "detail": "weight 0.75",
+   "file": "mini_env/taskset.py",
+   "line": 15
+  },
+  {
+   "kind": "reward",
+   "name": "polite",
+   "detail": "weight 1.0",
+   "file": "mini_env/taskset.py",
+   "line": 18
+  },
+  {
+   "kind": "metric",
+   "name": "length",
+   "detail": "",
+   "file": "mini_env/taskset.py",
+   "line": 12
+  },
+  {
+   "kind": "tools",
+   "name": "toolsets()",
+   "detail": "",
+   "file": "mini_env/taskset.py",
+   "line": 10
+  },
+  {
+   "kind": "load",
+   "name": "load()",
+   "detail": "",
+   "file": "mini_env/taskset.py",
+   "line": 27
+  }
+ ],
+ "skipped": []
+}

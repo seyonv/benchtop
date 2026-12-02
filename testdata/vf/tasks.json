@@ -1,0 +1,41 @@
+{
+ "env": "seyon/mini-env",
+ "limit": 200,
+ "truncated": false,
+ "error": null,
+ "tasks": [
+  {
+   "idx": 0,
+   "key": "k0",
+   "name": "sum-0",
+   "summary": "sum-0",
+   "prompt": "What is 0+0?",
+   "system_prompt": null,
+   "data": {
+    "answer": "0"
+   }
+  },
+  {
+   "idx": 1,
+   "key": "k1",
+   "name": "sum-1",
+   "summary": "sum-1",
+   "prompt": "What is 1+1?",
+   "system_prompt": null,
+   "data": {
+    "answer": "2"
+   }
+  },
+  {
+   "idx": 2,
+   "key": "k2",
+   "name": "sum-2",
+   "summary": "sum-2",
+   "prompt": "What is 2+2?",
+   "system_prompt": null,
+   "data": {
+    "answer": "4"
+   }
+  }
+ ]
+}
