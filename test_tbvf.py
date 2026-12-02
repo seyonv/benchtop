@@ -56,8 +56,8 @@ class TestCache(unittest.TestCase):
             env = tbvf.parse_env_id("a/b")
             old = tbvf.env_dir(env, "0.1.0")
             new = tbvf.env_dir(env, "0.2.0")
-            old.mkdir(parents=True)
-            new.mkdir(parents=True)
+            (old / "src").mkdir(parents=True)
+            (new / "src").mkdir(parents=True)
             os.utime(old, (1000, 1000))
             os.utime(new, (2000, 2000))
             self.assertTrue(tbvf.find_env_dir(env).name.endswith("@0.2.0"))
@@ -65,10 +65,23 @@ class TestCache(unittest.TestCase):
     def test_find_env_dir_pinned(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.dict(os.environ, {"BENCHTOP_VF_CACHE": tmp}):
-            tbvf.env_dir(tbvf.parse_env_id("a/b"), "0.1.0").mkdir(parents=True)
+            (tbvf.env_dir(tbvf.parse_env_id("a/b"), "0.1.0") / "src").mkdir(parents=True)
             self.assertIsNotNone(tbvf.find_env_dir(tbvf.parse_env_id("a/b@0.1.0")))
             self.assertIsNone(tbvf.find_env_dir(tbvf.parse_env_id("a/b@0.9.0")))
             self.assertIsNone(tbvf.find_env_dir(tbvf.parse_env_id("a/c")))
+
+    def test_find_env_dir_ignores_dirs_without_src(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"BENCHTOP_VF_CACHE": tmp}):
+            env = tbvf.parse_env_id("a/b")
+            good = tbvf.env_dir(env, "0.1.0")
+            stray = tbvf.env_dir(env, "unknown")
+            (good / "src").mkdir(parents=True)
+            stray.mkdir(parents=True)
+            os.utime(good, (1000, 1000))
+            os.utime(stray, (2000, 2000))
+            self.assertEqual(tbvf.find_env_dir(env), good)
+            self.assertIsNone(tbvf.find_env_dir(tbvf.parse_env_id("a/b@unknown")))
 
     def test_tool_check_names_the_install_command(self):
         with mock.patch("shutil.which", return_value=None):
@@ -155,6 +168,50 @@ class TestHub(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertFalse(rows[0]["pulled"])
         self.assertFalse(rows[0]["installed"])
+
+    def test_rows_strip_terminal_control_sequences(self):
+        hostile = "a\x1b]0;pwned\x07b\x1b[31mred\x1b]52;c;Zm9v\x07\x9b2J"
+        rows = tbvf.hub_rows({"environments": [{
+            "environment": hostile, "description": hostile, "version": hostile,
+            "updated_at": hostile, "tags": [hostile, "v1"]}]})["environments"]
+        row = rows[0]
+        for value in (row["id"], row["description"], row["version"], row["updated"],
+                      *row["tags"]):
+            self.assertNotRegex(value, r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+        self.assertEqual(row["description"], "a0;pwnedbred52;c;Zm9v2J")
+
+    def test_table_output_has_no_escape_sequences(self):
+        payload = {"environments": [{"environment": "a/b", "version": "1",
+                                     "description": "x\x1b]8;;http://evil\x1b\\y"}]}
+        out = io.StringIO()
+        with mock.patch("tbvf.tool_check", return_value=None), \
+                mock.patch("tbvf.hub", return_value=(
+                    {**tbvf.hub_rows(payload), "cached_age_s": None}, "bad\x1b[2J")), \
+                contextlib.redirect_stdout(out):
+            tbvf.main(["hub"])
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertIn("x8;;http://evily", out.getvalue())
+
+    def test_hub_error_from_prime_is_cleaned(self):
+        bad = mock.Mock(return_value=subprocess.CompletedProcess(
+            [], 1, stdout="", stderr="\x1b]0;t\x07boom"))
+        _, err = tbvf.hub(None, None, "stars", 1, run=bad)
+        self.assertNotIn("\x1b", err)
+        self.assertIn("boom", err)
+
+    def test_cache_write_failure_still_returns_the_rows(self):
+        with mock.patch.object(os, "replace", side_effect=OSError("disk full")):
+            payload, err = tbvf.hub(None, None, "stars", 1, run=self.ok_run())
+        self.assertIsNone(err)
+        self.assertTrue(payload["environments"])
+        hub_dir = Path(self.tmp.name) / "hub"
+        self.assertEqual(list(hub_dir.iterdir()) if hub_dir.exists() else [], [])
+
+    def test_cache_dir_that_cannot_be_made_still_returns_the_rows(self):
+        (Path(self.tmp.name) / "hub").write_text("a file, not a dir")
+        payload, err = tbvf.hub(None, None, "stars", 1, run=self.ok_run())
+        self.assertIsNone(err)
+        self.assertTrue(payload["environments"])
 
     def test_cli_json_output_includes_error_key(self):
         payload = tbvf.hub_rows(json.loads(self.text))
@@ -280,6 +337,39 @@ class TestPull(unittest.TestCase):
         again, error = tbvf.pull(self.env, run=fake_pull(V1ENV))
         self.assertEqual((again, error), (path, None))
         self.assertEqual(self.incoming(), [])
+
+    def test_requested_version_names_the_dir_even_when_pyproject_disagrees(self):
+        env = tbvf.parse_env_id("x/mini-env@0.3.0")
+        calls = []
+        path, error = tbvf.pull(env, run=fake_pull(V1ENV, calls))
+        self.assertIsNone(error)
+        self.assertEqual(path, tbvf.env_dir(env, "0.3.0"))
+        self.assertEqual(calls[0][-2:], ["-v", "0.3.0"])
+        self.assertIn("pyproject.toml says 0.2.0", sys.stderr.getvalue())
+        self.assertEqual(tbvf.find_env_dir(env), path)
+        self.assertIsNone(tbvf.find_env_dir(tbvf.parse_env_id("x/mini-env@0.2.0")))
+
+    def test_anatomy_of_a_versioned_id_pulls_that_version_once(self):
+        real = tbvf.pull
+        calls = []
+        out = io.StringIO()
+        with mock.patch.object(tbvf, "tool_check", return_value=None), \
+                mock.patch.object(tbvf, "pull", side_effect=lambda e: real(
+                    e, run=fake_pull(V1ENV, calls))), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(tbvf.main(["anatomy", "x/mini-env@0.3.0", "--json"]), 0)
+            self.assertEqual(json.loads(out.getvalue())["version"], "0.3.0")
+            self.assertEqual(tbvf.main(["anatomy", "x/mini-env@0.3.0", "--json"]), 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][-2:], ["-v", "0.3.0"])
+
+    def test_pull_storage_error_is_an_error_not_a_traceback(self):
+        with mock.patch.object(Path, "rename", side_effect=OSError("read-only")):
+            path, error = tbvf.pull(self.env, run=fake_pull(V1ENV))
+        self.assertIsNone(path)
+        self.assertIn("read-only", error)
+        self.assertEqual(self.incoming(), [])
+        self.assertIsNone(tbvf.find_env_dir(self.env))
 
     def test_pull_failure_reports_last_stderr_line(self):
         def run(argv, **kwargs):
@@ -477,6 +567,15 @@ class TestAnatomy(unittest.TestCase):
         self.assertEqual(len(json.loads(out.getvalue())["rows"]), 9)
         self.assertTrue((target / "anatomy.json").exists())
 
+    def test_text_output_strips_escape_sequences(self):
+        result = {"id_hint": "e\x1b]0;t\x07", "version": "1", "generation": "v1",
+                  "verifiers_req": "verifiers\x1b[2J", "skipped": ["\x1bz.py"],
+                  "rows": [{"kind": "reward", "name": "r\x1b]52;c;x\x07", "detail": "",
+                            "file": "f\x9b.py", "line": 1}]}
+        text = tbvf.format_anatomy(result)
+        self.assertNotRegex(text, r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+        self.assertIn("r52;c;x", text)
+
     def test_handler_text_output(self):
         cache = self.tmp / "cache"
         target = cache / "envs" / "o__mini@0.2.0"
@@ -576,6 +675,57 @@ class TestConsentAndTasks(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIsNone(tbvf.install(self.dir, run=run))
         self.assertEqual(len(calls), 2)
+
+    def test_install_waits_for_the_lock_then_skips_a_finished_install(self):
+        import fcntl
+        import threading
+        self.consent()
+        run = mock.Mock(return_value=_proc())
+        result = []
+        with open(self.dir / ".install.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            worker = threading.Thread(
+                target=lambda: result.append(tbvf.install(self.dir, run=run)))
+            with contextlib.redirect_stderr(io.StringIO()):
+                worker.start()
+                worker.join(0.3)
+                self.assertTrue(worker.is_alive(), "install did not wait for the lock")
+                (self.dir / "venv" / "bin").mkdir(parents=True)
+                (self.dir / "venv" / "bin" / "python").write_text("")
+                (self.dir / "venv" / ".installed").write_text("")
+                fcntl.flock(held, fcntl.LOCK_UN)
+                worker.join(5)
+        self.assertEqual(result, [None])
+        run.assert_not_called()
+        self.assertTrue((self.dir / "venv" / ".installed").exists())
+
+    def test_failed_install_leaves_no_installed_marker(self):
+        self.consent()
+
+        def run(argv, **kw):
+            (self.dir / "venv" / "bin").mkdir(parents=True, exist_ok=True)
+            (self.dir / "venv" / "bin" / "python").write_text("")
+            return _proc(1 if argv[1] == "pip" else 0, "", "boom\n")
+        self.assertEqual(tbvf.install(self.dir, run=run), "boom")
+        self.assertFalse((self.dir / "venv" / ".installed").exists())
+
+    def test_cli_consent_names_the_exact_version(self):
+        env = tbvf.parse_env_id("o/mini")
+        err = io.StringIO()
+        stdin = io.StringIO("n\n")
+        stdin.isatty = lambda: True
+        with mock.patch.object(sys, "stdin", stdin), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(tbvf._consent(self.dir, env, False))
+        self.assertIn("install o/mini@0.2.0", err.getvalue())
+        self.assertIn("tbrun vf anatomy o/mini@0.2.0", err.getvalue())
+
+    def test_tasks_text_output_strips_escape_sequences(self):
+        row = {"idx": 0, "key": "k", "name": None, "summary": "s\x1b]0;t\x07",
+               "prompt": "p\x1b[2J\tq\nr", "system_prompt": None, "data": {}}
+        text = tbvf.format_tasks({"tasks": [row], "truncated": False})
+        self.assertNotRegex(text, r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+        self.assertIn("p\tq\n    r", text)
 
     def test_install_without_consent_never_runs(self):
         run = mock.Mock()

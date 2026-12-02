@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fcntl
 import hashlib
 import json
 import os
@@ -62,12 +63,16 @@ def env_dir(env: EnvId, version: str) -> Path:
 def find_env_dir(env: EnvId) -> Path | None:
     if env.version is not None:
         path = env_dir(env, env.version)
-        return path if path.is_dir() else None
+        return path if (path / "src").is_dir() else None
     envs = cache_root() / "envs"
     if not envs.is_dir():
         return None
-    found = [p for p in envs.glob(f"{env.owner}__{env.name}@*") if p.is_dir()]
+    found = [p for p in envs.glob(f"{env.owner}__{env.name}@*") if (p / "src").is_dir()]
     return max(found, key=lambda p: p.stat().st_mtime) if found else None
+
+
+def dir_version(path: Path) -> str:
+    return path.name.rpartition("@")[2]
 
 
 def tool_check(names: tuple[str, ...] = ("prime", "uv")) -> str | None:
@@ -102,18 +107,26 @@ def _flags(env_id: str) -> tuple[bool, bool]:
     return (found / "src").is_dir(), (found / "venv").is_dir()
 
 
+def _clean_value(value):
+    if isinstance(value, str):
+        return _clean(value)
+    if isinstance(value, list):
+        return [_clean_value(v) for v in value]
+    return value
+
+
 def hub_rows(payload: dict) -> dict:
     rows = []
     for row in payload.get("environments") or []:
-        env_id = row.get("environment", "")
-        tags = row.get("tags") or []
+        env_id = _clean_value(row.get("environment", ""))
+        tags = _clean_value(row.get("tags") or [])
         pulled, installed = _flags(env_id)
         rows.append({
             "id": env_id,
-            "description": row.get("description") or "",
-            "version": row.get("version"),
+            "description": _clean_value(row.get("description") or ""),
+            "version": _clean_value(row.get("version")),
             "stars": row.get("stars") or 0,
-            "updated": row.get("updated_at"),
+            "updated": _clean_value(row.get("updated_at")),
             "tags": tags,
             "generation": "v1" if "v1" in tags else "legacy",
             "pulled": pulled,
@@ -143,7 +156,7 @@ def hub(search, tag, sort, page, *, run=subprocess.run, now=time.time):
     try:
         proc = run(argv, capture_output=True, text=True, timeout=30)
         if proc.returncode != 0:
-            error = f"prime exited {proc.returncode}: {(proc.stderr or '').strip()}"
+            error = f"prime exited {proc.returncode}: {_clean((proc.stderr or '').strip())}"
         else:
             try:
                 payload = json.loads(proc.stdout)
@@ -156,8 +169,7 @@ def hub(search, tag, sort, page, *, run=subprocess.run, now=time.time):
     except OSError as exc:
         error = f"could not run prime: {exc}"
     if error is None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"fetched_at": now(), "payload": payload}))
+        _write_cache(path, {"fetched_at": now(), "payload": payload})
         return {**hub_rows(payload), "cached_age_s": None}, None
     if cached is not None:
         return {**hub_rows(cached["payload"]),
@@ -177,7 +189,7 @@ def cmd_hub(args: argparse.Namespace) -> int:
         print(json.dumps({**payload, "error": error}))
         return 0
     if error:
-        print(f"error: {error}")
+        print(f"error: {_clean(error)}")
     if payload["cached_age_s"] is not None:
         print(f"(cached {payload['cached_age_s']} s ago)")
     for r in payload["environments"]:
@@ -297,7 +309,10 @@ def pull(env: EnvId, *, run=subprocess.run) -> tuple[Path | None, str | None]:
     envs = cache_root() / "envs"
     incoming = envs / f".incoming-{os.getpid()}"
     shutil.rmtree(incoming, ignore_errors=True)
-    envs.mkdir(parents=True, exist_ok=True)
+    try:
+        envs.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return None, f"could not create {envs}: {exc}"
     argv = pull_argv(env, incoming)
     print("$ " + shlex.join(argv), file=sys.stderr)
     try:
@@ -309,10 +324,17 @@ def pull(env: EnvId, *, run=subprocess.run) -> tuple[Path | None, str | None]:
             return None, f"could not run prime: {exc}"
         if proc.returncode != 0:
             return None, _last_line(proc.stderr, f"prime exited {proc.returncode}")
-        target = env_dir(env, project_meta(incoming)["version"])
+        found = project_meta(incoming)["version"]
+        if env.version is not None and found != env.version:
+            print(f"note: asked for {env.version}, its pyproject.toml says {found};"
+                  f" keeping it as {env.version}", file=sys.stderr)
+        target = env_dir(env, env.version or found)
         if not (target / "src").exists():
-            target.mkdir(parents=True, exist_ok=True)
-            incoming.rename(target / "src")
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                incoming.rename(target / "src")
+            except OSError as exc:
+                return None, f"could not store the pull in {target}: {exc}"
         return target, None
     finally:
         shutil.rmtree(incoming, ignore_errors=True)
@@ -346,8 +368,8 @@ def cmd_pull(args: argparse.Namespace) -> int:
         return 1
     env, path = found
     meta = project_meta(path / "src")
-    print(f"pulled {env.slug}@{meta['version']} -> {path}")
-    print(f"generation: {generation(meta)} ({meta['verifiers_req']})")
+    print(_clean(f"pulled {env.slug}@{dir_version(path)} -> {path}\n"
+                 f"generation: {generation(meta)} ({meta['verifiers_req']})"))
     return 0
 
 
@@ -494,7 +516,7 @@ def anatomy(src: Path) -> dict:
 
 
 def write_anatomy(env_dir: Path) -> dict:
-    result = anatomy(env_dir / "src")
+    result = {**anatomy(env_dir / "src"), "version": dir_version(env_dir)}
     (env_dir / "anatomy.json").write_text(json.dumps(result, indent=2))
     return result
 
@@ -509,7 +531,7 @@ def format_anatomy(result: dict) -> str:
     lines += [f"{k:<{kw}}  {n:<{nw}}  {loc}" for k, n, loc in cells]
     if result["skipped"]:
         lines.append("skipped: " + ", ".join(result["skipped"]))
-    return "\n".join(lines)
+    return _clean("\n".join(lines))
 
 
 def cmd_anatomy(args: argparse.Namespace) -> int:
@@ -531,6 +553,12 @@ SUMMARY_CHARS = 120
 
 
 _CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]|[\x00-\x08\x0a-\x1f\x7f]")
+_UNSAFE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _clean(text: str) -> str:
+    """Drop terminal control characters and escape sequences; keep \\n and \\t."""
+    return _UNSAFE.sub("", text)
 
 
 def _last_line(text: str | None, fallback: str) -> str:
@@ -547,13 +575,13 @@ def give_consent(env_dir: Path) -> None:
 
 
 def ensure_consent(env_dir: Path, slug: str, yes: bool, *,
-                   ask=input, out=sys.stderr) -> bool:
+                   ask=input, out=None) -> bool:
     if has_consent(env_dir):
         return True
     if not yes:
         if not sys.stdin.isatty():
             return False
-        print(CONSENT_TEXT.format(slug=slug), file=out)
+        print(f"install {slug}\n" + CONSENT_TEXT.format(slug=slug), file=out or sys.stderr)
         try:
             answer = ask("Install? [y/N] ")
         except EOFError:
@@ -574,6 +602,16 @@ def install_argv(env_dir: Path) -> list[list[str]]:
 def install(env_dir: Path, *, run=subprocess.run) -> str | None:
     if not has_consent(env_dir):
         return NO_CONSENT
+    with open(env_dir / ".install.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("waiting for another install of this environment ...", file=sys.stderr)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        return _install_locked(env_dir, run)
+
+
+def _install_locked(env_dir: Path, run) -> str | None:
     venv = env_dir / "venv"
     if (venv / "bin" / "python").exists() and (venv / ".installed").exists():
         return None
@@ -657,8 +695,9 @@ def _valid_cache(cached, limit: int):
 
 
 def _write_cache(cache: Path, result: dict) -> None:
-    tmp = cache.with_name(f".tasks.json.{os.getpid()}")
+    tmp = cache.with_name(f".{cache.name}.{os.getpid()}")
     try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(result, indent=2, allow_nan=False))
         os.replace(tmp, cache)
     except (OSError, ValueError):
@@ -718,7 +757,7 @@ def tasks(env_dir: Path, limit: int = 200, *, refresh: bool = False,
 
 
 def _consent(path: Path, env: EnvId, yes: bool) -> bool:
-    if ensure_consent(path, env.slug, yes):
+    if ensure_consent(path, f"{env.slug}@{dir_version(path)}", yes):
         return True
     print("not installed: no consent (re-run with -y to agree)", file=sys.stderr)
     return False
@@ -743,7 +782,7 @@ def format_tasks(result: dict) -> str:
         lines += [""] + ["    " + ln for ln in rows[0]["prompt"].splitlines()]
     suffix = " (more exist)" if result["truncated"] else ""
     lines.append(f"{len(rows)} tasks{suffix}")
-    return "\n".join(lines)
+    return _clean("\n".join(lines))
 
 
 def cmd_tasks(args: argparse.Namespace) -> int:
