@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import subprocess
 import tempfile
@@ -17,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 import tbvf
 
 FIXTURE_HUB = Path(__file__).parent / "testdata" / "vf" / "hub-page.json"
+V1ENV = Path(__file__).parent / "testdata" / "vf" / "v1env"
+LEGACYENV = Path(__file__).parent / "testdata" / "vf" / "legacyenv"
 
 
 class TestEnvId(unittest.TestCase):
@@ -168,9 +171,136 @@ class TestHub(unittest.TestCase):
         self.assertTrue(data["environments"])
 
 
+def fake_pull(source, calls=None):
+    def run(argv, **kwargs):
+        if calls is not None:
+            calls.append(argv)
+        shutil.copytree(source, argv[argv.index("-t") + 1], dirs_exist_ok=True)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    return run
+
+
+class TestPull(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = mock.patch.dict(os.environ, {"BENCHTOP_VF_CACHE": self.tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        quiet = mock.patch.object(sys, "stderr", io.StringIO())
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        self.env = tbvf.parse_env_id("x/mini-env")
+
+    def incoming(self):
+        return list((Path(self.tmp.name) / "envs").glob(".incoming-*"))
+
+    def test_pull_argv_without_and_with_version(self):
+        target = Path("/t")
+        self.assertEqual(tbvf.pull_argv(tbvf.parse_env_id("a/b"), target),
+                         ["prime", "--plain", "env", "pull", "a/b", "-t", "/t"])
+        self.assertEqual(tbvf.pull_argv(tbvf.parse_env_id("a/b@1.2"), target),
+                         ["prime", "--plain", "env", "pull", "a/b", "-t", "/t",
+                          "-v", "1.2"])
+
+    def test_project_meta_on_fixtures(self):
+        v1 = tbvf.project_meta(V1ENV)
+        self.assertEqual((v1["name"], v1["version"], v1["tags"], v1["verifiers_req"]),
+                         ("mini-env", "0.2.0", ["v1"], "verifiers>=0.3.1"))
+        legacy = tbvf.project_meta(LEGACYENV)
+        self.assertEqual((legacy["name"], legacy["version"], legacy["tags"],
+                          legacy["verifiers_req"]),
+                         ("legacy-env", "0.1.3", [], "verifiers>=0.1.2"))
+
+    def test_project_meta_missing_or_malformed(self):
+        empty = Path(self.tmp.name) / "empty"
+        empty.mkdir()
+        meta = tbvf.project_meta(empty)
+        self.assertEqual((meta["version"], meta["tags"], meta["verifiers_req"]),
+                         ("unknown", [], None))
+        (empty / "pyproject.toml").write_text("[project\nname = ")
+        meta = tbvf.project_meta(empty)
+        self.assertEqual((meta["version"], meta["verifiers_req"]), ("unknown", None))
+
+    def test_project_meta_skips_other_dependencies_and_case(self):
+        src = Path(self.tmp.name) / "p"
+        src.mkdir()
+        (src / "pyproject.toml").write_text(
+            '[project]\nversion = "1"\n'
+            'dependencies = ["verifiers-extra>=9.0", "Verifiers[x]>=0.3.2"]\n')
+        self.assertEqual(tbvf.project_meta(src)["verifiers_req"], "Verifiers[x]>=0.3.2")
+
+    def test_generation_rules(self):
+        def gen(req, tags=()):
+            return tbvf.generation({"verifiers_req": req, "tags": list(tags)})
+        self.assertEqual(gen("verifiers>=0.3.1"), "v1")
+        self.assertEqual(gen("verifiers[harbor]>=0.3.1"), "v1")
+        self.assertEqual(gen("verifiers>=0.1.2"), "legacy")
+        self.assertEqual(gen("verifiers==0.1.9"), "legacy")
+        self.assertEqual(gen("verifiers>=0.1.2", ["v1"]), "legacy")
+        self.assertEqual(gen("verifiers", ["v1"]), "v1")
+        self.assertEqual(gen("verifiers"), "legacy")
+        self.assertEqual(gen(None), "legacy")
+
+    def test_pull_lands_in_versioned_dir_and_is_idempotent(self):
+        calls = []
+        path, error = tbvf.pull(self.env, run=fake_pull(V1ENV, calls))
+        self.assertIsNone(error)
+        self.assertEqual(path, Path(self.tmp.name) / "envs" / "x__mini-env@0.2.0")
+        self.assertTrue((path / "src" / "pyproject.toml").is_file())
+        self.assertEqual(calls[0][:6], ["prime", "--plain", "env", "pull", "x/mini-env", "-t"])
+        again, error = tbvf.pull(self.env, run=fake_pull(V1ENV))
+        self.assertEqual((again, error), (path, None))
+        self.assertEqual(self.incoming(), [])
+
+    def test_pull_failure_reports_last_stderr_line(self):
+        def run(argv, **kwargs):
+            Path(argv[argv.index("-t") + 1]).mkdir(parents=True, exist_ok=True)
+            return subprocess.CompletedProcess(argv, 1, "", "warn\nnot found\n")
+        self.assertEqual(tbvf.pull(self.env, run=run), (None, "not found"))
+        self.assertEqual(self.incoming(), [])
+
+    def test_hostile_version_becomes_unknown(self):
+        src = Path(self.tmp.name) / "evil"
+        src.mkdir()
+        (src / "pyproject.toml").write_text('[project]\nversion = "../../x"\n')
+        path, error = tbvf.pull(self.env, run=fake_pull(src))
+        self.assertIsNone(error)
+        self.assertEqual(path, tbvf.env_dir(self.env, "unknown"))
+
+    def test_pull_prints_command_line_to_stderr(self):
+        tbvf.pull(self.env, run=fake_pull(V1ENV))
+        self.assertTrue(sys.stderr.getvalue().startswith("$ prime --plain env pull x/mini-env -t "))
+
+    def test_pull_command_prints_summary(self):
+        path, _ = tbvf.pull(self.env, run=fake_pull(V1ENV))
+        out = io.StringIO()
+        with mock.patch.object(tbvf, "tool_check", return_value=None), \
+                mock.patch.object(tbvf, "pull", return_value=(path, None)), \
+                contextlib.redirect_stdout(out):
+            code = tbvf.main(["pull", "x/mini-env"])
+        self.assertEqual(code, 0)
+        self.assertIn("pulled x/mini-env@0.2.0 -> " + str(path), out.getvalue())
+        self.assertIn("generation: v1 (verifiers>=0.3.1)", out.getvalue())
+
+    def test_pull_command_reports_error(self):
+        err = io.StringIO()
+        with mock.patch.object(tbvf, "tool_check", return_value=None), \
+                mock.patch.object(tbvf, "pull", return_value=(None, "boom")), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(tbvf.main(["pull", "x/mini-env"]), 1)
+        self.assertIn("boom", err.getvalue())
+
+    def test_pull_command_rejects_bad_id(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(tbvf.main(["pull", "nope"]), 1)
+        self.assertIn("not an environment id", err.getvalue())
+
+
 class TestMain(unittest.TestCase):
     def test_subcommands_are_stubs_returning_2(self):
-        for sub in ("pull", "anatomy", "install", "tasks"):
+        for sub in ("anatomy", "install", "tasks"):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 code = tbvf.main([sub, "a/b"])

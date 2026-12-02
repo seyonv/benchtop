@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -189,8 +190,94 @@ def cmd_hub(args: argparse.Namespace) -> int:
     return 0 if not error else 1
 
 
+def pull_argv(env: EnvId, target: Path) -> list[str]:
+    argv = ["prime", "--plain", "env", "pull", env.slug, "-t", str(target)]
+    return argv + (["-v", env.version] if env.version else [])
+
+
+_VERSION = re.compile(r"[A-Za-z0-9._-]+")
+_LOWER_BOUND = re.compile(r"(>=|==|~=|>)\s*(\d+)\.(\d+)")
+
+
+def project_meta(src: Path) -> dict:
+    import tomllib
+    meta = {"name": "", "version": "unknown", "description": "", "tags": [],
+            "verifiers_req": None}
+    try:
+        project = tomllib.loads((src / "pyproject.toml").read_text()).get("project")
+    except (OSError, ValueError):
+        return meta
+    if not isinstance(project, dict):
+        return meta
+    for key in ("name", "description"):
+        if isinstance(project.get(key), str):
+            meta[key] = project[key]
+    version = project.get("version")
+    if isinstance(version, str) and _VERSION.fullmatch(version) \
+            and version not in (".", ".."):
+        meta["version"] = version
+    tags = project.get("tags")
+    if isinstance(tags, list):
+        meta["tags"] = [t for t in tags if isinstance(t, str)]
+    deps = project.get("dependencies")
+    for dep in deps if isinstance(deps, list) else []:
+        if isinstance(dep, str) and re.split(r"[\[<>=~! ;]", dep.strip(), maxsplit=1)[0].lower() == "verifiers":
+            meta["verifiers_req"] = dep.strip()
+            break
+    return meta
+
+
+def generation(meta: dict) -> str:
+    found = _LOWER_BOUND.search(meta.get("verifiers_req") or "")
+    if found:
+        return "v1" if (int(found[2]), int(found[3])) >= (0, 3) else "legacy"
+    return "v1" if "v1" in meta.get("tags", []) else "legacy"
+
+
+def pull(env: EnvId, *, run=subprocess.run) -> tuple[Path | None, str | None]:
+    envs = cache_root() / "envs"
+    incoming = envs / f".incoming-{os.getpid()}"
+    shutil.rmtree(incoming, ignore_errors=True)
+    envs.mkdir(parents=True, exist_ok=True)
+    argv = pull_argv(env, incoming)
+    print("$ " + shlex.join(argv), file=sys.stderr)
+    try:
+        try:
+            proc = run(argv, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            return None, "prime timed out after 300 s"
+        except OSError as exc:
+            return None, f"could not run prime: {exc}"
+        if proc.returncode != 0:
+            lines = (proc.stderr or "").strip().splitlines()
+            return None, lines[-1] if lines else f"prime exited {proc.returncode}"
+        target = env_dir(env, project_meta(incoming)["version"])
+        if not (target / "src").exists():
+            target.mkdir(parents=True, exist_ok=True)
+            incoming.rename(target / "src")
+        return target, None
+    finally:
+        shutil.rmtree(incoming, ignore_errors=True)
+
+
 def cmd_pull(args: argparse.Namespace) -> int:
-    return _not_implemented(args)
+    try:
+        env = parse_env_id(args.env or "")
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    problem = tool_check(("prime",))
+    if problem:
+        print(problem, file=sys.stderr)
+        return 1
+    path, error = pull(env)
+    if error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    meta = project_meta(path / "src")
+    print(f"pulled {env.slug}@{meta['version']} -> {path}")
+    print(f"generation: {generation(meta)} ({meta['verifiers_req']})")
+    return 0
 
 
 def cmd_anatomy(args: argparse.Namespace) -> int:
