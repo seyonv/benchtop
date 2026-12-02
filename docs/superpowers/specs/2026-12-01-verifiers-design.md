@@ -1,6 +1,6 @@
 # benchtop for Prime Intellect verifiers: explore, run, read
 
-Date: 2026-12-01. Status: draft for review.
+Date: 2026-12-01. Status: Part A approved to build; Part B deferred.
 
 ## Why
 
@@ -14,6 +14,38 @@ training on it with prime-rl.
 So the tool is judged as a teaching instrument. Every screen should leave the
 reader knowing a real name they could type themselves: the class, the file, the
 flag, the command.
+
+## Build order (owner's decision, 2026-12-01)
+
+The owner does not want to pay for Prime Intellect now. So this design is
+built in two parts, and only Part A is planned and built first.
+
+**Part A: viewing. No Prime login, no payment, no model calls.**
+
+- The hub list for all 1,968 environments, both generations.
+- Pull, the anatomy header, the README, the file reader and the command tab.
+  All of this is `prime env list|info|pull` plus a static scan, which were
+  checked working without a login.
+- The task list and task tab for current-API environments. This is free, but
+  it installs the environment and runs its code locally, so it sits behind the
+  consent step.
+- Commands: `vf hub`, `vf pull`, `vf anatomy`, `vf install`, `vf tasks`.
+
+Part A never asks for a login and never shows a Prime Inference option. Where
+a run would start, the UI shows the exact `vf-run` command a person could type
+and says running arrives in Part B.
+
+**Part B: running and reading runs. Deferred until the owner asks.**
+
+- Harness, model, endpoint and runtime pickers, the banner, `vf run`,
+  `vf episodes`, `vf episode`, the report and the episode view.
+- It will use an endpoint the owner already pays for or a local model, on the
+  local `docker` or `subprocess` runtime. Prime Inference and Prime sandboxes
+  stay optional and off by default.
+- Everything marked UNVERIFIED below belongs to Part B and is settled by its
+  first real run.
+
+Sections below describe both parts; each Part B item is labelled.
 
 ## Facts this design rests on
 
@@ -184,7 +216,7 @@ contract is fixed:
             "tokens_in": 0, "tokens_out": 0, "seconds": 0.0}]}
 ```
 
-### The banner
+### The banner (Part B)
 
 ```
   SOURCE   verifiers 0.4.1 (v1 API)
@@ -258,15 +290,15 @@ and running need an install, which shows once:
   You can read all of it first in the files tab.   [i] install   [esc] not now
 ```
 
-**Run flow:** `enter` on a task or on "all tasks" opens the existing chain of
+**Run flow (Part B):** `enter` on a task or on "all tasks" opens the existing chain of
 pickers with two added steps: harness, model, endpoint (Prime Inference, or a
 saved OpenAI-compatible endpoint; each marked reachable or not, as the model
 picker does today), runtime, then the banner as the confirm screen.
 
-**Jobs view:** one list for both sources, with a source column. Selecting a
+**Jobs view (Part B):** one list for both sources, with a source column. Selecting a
 verifiers run shows the report; `enter` opens the new episode view.
 
-**Episode view (new):**
+**Episode view (new, Part B):**
 
 ```
  RUN 2026-12-01__15-20-11 · general-agent · bash · deepseek-v4-flash · mean 0.50
@@ -286,7 +318,7 @@ verifiers run shows the report; `enter` opens the new episode view.
 While a run is in progress the list refreshes as lines are appended to
 `traces.jsonl`.
 
-### The report (`tbrun report` on a verifiers run)
+### The report (`tbrun report` on a verifiers run) (Part B)
 
 Episodes finished and failed; mean total reward; a row per reward function
 (mean, weight, how many scored null); a row per metric; stop conditions
@@ -377,8 +409,5 @@ overruled in review.
 
 ## Open point for the owner
 
-The first build step is one real two-task run of a small v1 environment, to
-capture the fixture every later step tests against. That needs a model
-endpoint. Options: `prime login` and Prime Inference (their default; billed by
-Prime), or an existing OpenAI-compatible key. It also means running one hub
-environment's code on this Mac.
+None for Part A. Part B needs a model endpoint that is not Prime-billed; that
+is asked when Part B starts.
