@@ -423,6 +423,39 @@ class TestAnatomy(unittest.TestCase):
         self.assertIn(("stop", "s", ""), triples)
         self.assertIn(("validate", "validate()", ""), triples)
 
+    def test_huge_int_weight_is_unknown_not_fatal(self):
+        digits = "9" * 400
+        (self.src / "huge.py").write_text(
+            "class T(vf.Task):\n"
+            f"    @vf.reward(weight={digits})\n"
+            "    def r(self): pass\n"
+            "def a(): pass\n"
+            f"x = vf.Rubric(funcs=[a], weights=[{digits}])\n")
+        result = tbvf.anatomy(self.src)
+        triples = self.triples(result)
+        self.assertIn(("reward", "r", "weight ?"), triples)
+        self.assertIn(("reward", "a", "weight 1.0"), triples)
+        self.assertEqual(len(result["rows"]), 9 + 3)
+
+    def test_deep_subscript_chain_cannot_crash_scan(self):
+        (self.src / "deep.py").write_text(
+            "class A(x" + "[0]" * 50000 + "): pass\n")
+        result = tbvf.anatomy(self.src)
+        self.assertEqual(len([r for r in result["rows"] if r["file"] != "deep.py"]), 9)
+
+    def test_deeply_nested_expression_cannot_crash_scan(self):
+        (self.src / "nest.py").write_text("x = " + "(" * 50000 + "1" + ")" * 50000 + "\n")
+        (self.src / "calls.py").write_text("x = f" + "()" * 50000 + "\n")
+        result = tbvf.anatomy(self.src)
+        self.assertEqual(len([r for r in result["rows"]
+                              if r["file"] not in ("nest.py", "calls.py")]), 9)
+
+    def test_first_priority_kind_wins_with_several_bases(self):
+        (self.src / "multi.py").write_text("class M(vf.Task, vf.Taskset): pass\n")
+        result = tbvf.anatomy(self.src)
+        self.assertIn(("taskset", "M", ""), self.triples(result))
+        self.assertNotIn(("task", "M", ""), self.triples(result))
+
     def test_write_anatomy_saves_json(self):
         env = self.tmp / "env"
         env.mkdir()

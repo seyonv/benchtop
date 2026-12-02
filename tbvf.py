@@ -353,21 +353,32 @@ _BASE_KINDS = {"Taskset": "taskset", "Task": "task", "TaskData": "data",
 
 
 def _last(node: ast.AST) -> str | None:
-    if isinstance(node, ast.Subscript):
-        return _last(node.value)
-    if isinstance(node, ast.Call):
-        return _last(node.func)
+    while True:
+        if isinstance(node, ast.Subscript):
+            node = node.value
+        elif isinstance(node, ast.Call):
+            node = node.func
+        elif isinstance(node, ast.Attribute):
+            return node.attr
+        elif isinstance(node, ast.Name):
+            return node.id
+        else:
+            return None
+
+
+def _callee(node: ast.AST) -> str | None:
     if isinstance(node, ast.Attribute):
         return node.attr
-    if isinstance(node, ast.Name):
-        return node.id
-    return None
+    return node.id if isinstance(node, ast.Name) else None
 
 
 def _number(node: ast.AST | None) -> float | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) \
             and not isinstance(node.value, bool):
-        return float(node.value)
+        try:
+            return float(node.value)
+        except OverflowError:
+            return None
     return None
 
 
@@ -399,7 +410,7 @@ def _file_rows(tree: ast.AST, rel: str) -> tuple[list[dict], list[str]]:
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef):
             bases = [_last(b) for b in node.bases]
-            kind = next((_BASE_KINDS[b] for b in bases if b in _BASE_KINDS), None)
+            kind = next((k for b, k in _BASE_KINDS.items() if b in bases), None)
             if not kind:
                 continue
             add(kind, node.name, node.lineno)
@@ -425,7 +436,7 @@ def _file_rows(tree: ast.AST, rel: str) -> tuple[list[dict], list[str]]:
                         add("validate", "validate()", fn.lineno)
                 if kind == "taskset" and fn.name == "load":
                     add("load", "load()", fn.lineno)
-        elif isinstance(node, ast.Call) and _last(node.func) == "Rubric":
+        elif isinstance(node, ast.Call) and _callee(node.func) == "Rubric":
             kws = {k.arg: k.value for k in node.keywords}
             names = kws.get("funcs")
             if not (isinstance(names, ast.List) and all(isinstance(e, ast.Name) for e in names.elts)):
@@ -462,11 +473,11 @@ def anatomy(src: Path) -> dict:
     for path in _scan_files(src):
         rel = path.relative_to(src).as_posix()
         try:
-            tree = ast.parse(path.read_bytes())
-        except (SyntaxError, ValueError, OSError):
+            file_rows, file_exports = _file_rows(ast.parse(path.read_bytes()), rel)
+        except (SyntaxError, ValueError, OSError, RecursionError, MemoryError,
+                OverflowError):
             skipped.append(rel)
             continue
-        file_rows, file_exports = _file_rows(tree, rel)
         rows += file_rows
         exports += file_exports
     rows.sort(key=lambda r: (_KIND_ORDER.index(r["kind"]), r["file"], r["line"]))
