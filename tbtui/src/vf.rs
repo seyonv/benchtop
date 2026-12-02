@@ -134,7 +134,11 @@ pub fn parse_hub(json: &str) -> Result<HubPage, String> {
         page: num_of(&v, "page"),
         per_page: num_of(&v, "per_page"),
         environments,
-        cached_age_s: v.get("cached_age_s").and_then(Value::as_u64),
+        cached_age_s: v
+            .get("cached_age_s")
+            .and_then(Value::as_f64)
+            .filter(|a| *a >= 0.0)
+            .map(|a| a as u64),
         error: opt_str(&v, "error"),
     })
 }
@@ -261,7 +265,8 @@ pub fn pull_and_anatomy(tbrun_py: &Path, id: &str) -> Result<(PathBuf, Anatomy),
     let args = vec!["anatomy".to_string(), id.to_string(), "--json".to_string()];
     let anatomy = parse_anatomy(&run_vf(tbrun_py, &args)?)?;
     let base = id.split('@').next().unwrap_or(id);
-    let dir = src_dir(base, &anatomy.version);
+    let dir = src_dir(base, &anatomy.version)
+        .ok_or_else(|| format!("{id}: not a valid environment id or version"))?;
     Ok((dir, anatomy))
 }
 
@@ -287,19 +292,44 @@ fn cache_root() -> PathBuf {
     cache_root_from(std::env::var("BENCHTOP_VF_CACHE").ok())
 }
 
-fn env_dir_in(root: &Path, id: &str, version: &str) -> PathBuf {
-    root.join("envs").join(format!("{}@{}", id.replacen('/', "__", 1), version))
+fn valid_part(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-pub fn src_dir(id: &str, version: &str) -> PathBuf {
-    env_dir_in(&cache_root(), id, version).join("src")
+fn env_dir_in(root: &Path, id: &str, version: &str) -> Option<PathBuf> {
+    let base = id.split('@').next().unwrap_or(id);
+    let (owner, name) = base.split_once('/')?;
+    if !(valid_part(owner) && valid_part(name) && valid_part(version)) {
+        return None;
+    }
+    Some(root.join("envs").join(format!("{owner}__{name}@{version}")))
+}
+
+pub fn src_dir(id: &str, version: &str) -> Option<PathBuf> {
+    env_dir_in(&cache_root(), id, version).map(|d| d.join("src"))
+}
+
+fn is_installed_in(root: &Path, id: &str, version: &str) -> bool {
+    env_dir_in(root, id, version)
+        .is_some_and(|d| d.join("venv").join(".installed").exists())
 }
 
 pub fn is_installed(id: &str, version: &str) -> bool {
-    env_dir_in(&cache_root(), id, version)
-        .join("venv")
-        .join(".installed")
-        .exists()
+    is_installed_in(&cache_root(), id, version)
+}
+
+fn shell_word(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '@' | ':' | '=' | '-'));
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 pub fn commands_for(
@@ -308,7 +338,8 @@ pub fn commands_for(
     generation_v1: bool,
     task_key: Option<&str>,
 ) -> Vec<(String, String)> {
-    let name = id.split_once('/').map_or(id, |(_, n)| n);
+    let name = shell_word(id.split_once('/').map_or(id, |(_, n)| n));
+    let id = shell_word(id);
     let mut out = vec![
         ("details and install commands".to_string(), format!("prime env info {id}")),
         ("download the source".to_string(), format!("prime env pull {id}")),
@@ -322,7 +353,7 @@ pub fn commands_for(
         if let Some(key) = task_key {
             out.push((
                 "run just this task (needs a model endpoint)".to_string(),
-                format!("vf-run {name} --select.keys {key} -m MODEL"),
+                format!("vf-run {name} --select.keys {} -m MODEL", shell_word(key)),
             ));
         }
     }
@@ -442,15 +473,49 @@ mod tests {
     }
 
     #[test]
-    fn env_dir_layout_and_installed_marker() {
+    fn env_dir_layout_and_refusals() {
+        let root = Path::new("/r");
+        assert_eq!(
+            env_dir_in(root, "owner/name", "0.2.0"),
+            Some(PathBuf::from("/r/envs/owner__name@0.2.0"))
+        );
+        assert_eq!(
+            env_dir_in(root, "owner/name@9", "0.2.0"),
+            Some(PathBuf::from("/r/envs/owner__name@0.2.0"))
+        );
+        for id in ["a/../../x", "a/b/c", "../x/y", "a/..", "", "a", "a/b c"] {
+            assert_eq!(env_dir_in(root, id, "1"), None, "{id}");
+        }
+        for v in ["../z", "1/2", "", ".."] {
+            assert_eq!(env_dir_in(root, "a/b", v), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn installed_marker() {
         let root = std::env::temp_dir().join(format!("vf-test-{}", std::process::id()));
-        let dir = env_dir_in(&root, "owner/name", "0.2.0");
-        assert_eq!(dir, root.join("envs").join("owner__name@0.2.0"));
-        assert!(!dir.join("venv").join(".installed").exists());
+        let dir = env_dir_in(&root, "owner/name", "0.2.0").unwrap();
+        assert!(!is_installed_in(&root, "owner/name", "0.2.0"));
         std::fs::create_dir_all(dir.join("venv")).unwrap();
         std::fs::write(dir.join("venv").join(".installed"), "").unwrap();
-        assert!(dir.join("venv").join(".installed").exists());
+        assert!(is_installed_in(&root, "owner/name", "0.2.0"));
+        assert!(!is_installed_in(&root, "a/../../x", "0.2.0"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cached_age_accepts_float_and_drops_negative() {
+        assert_eq!(parse_hub(r#"{"cached_age_s":12.7}"#).unwrap().cached_age_s, Some(12));
+        assert_eq!(parse_hub(r#"{"cached_age_s":5}"#).unwrap().cached_age_s, Some(5));
+        assert_eq!(parse_hub(r#"{"cached_age_s":-3}"#).unwrap().cached_age_s, None);
+    }
+
+    #[test]
+    fn commands_quote_unsafe_values() {
+        let v1 = commands_for("a/b", "1", true, Some("my key"));
+        assert_eq!(v1[4].1, "vf-run b --select.keys 'my key' -m MODEL");
+        let q = commands_for("a/b", "1", true, Some("it's"));
+        assert!(q[4].1.contains("'it'\\''s'"));
     }
 
     #[test]
