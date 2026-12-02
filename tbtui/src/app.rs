@@ -32,6 +32,8 @@ pub struct VfEnv {
     pub tasks: vf::VfTasks,
     /// What a background thread is doing for it, if anything.
     pub loading: Option<&'static str>,
+    /// Every `tbrun vf` command run for it, as shown on the command tab.
+    pub ran: Vec<String>,
 }
 
 /// A row of the verifiers left list.
@@ -231,6 +233,8 @@ pub struct App {
     /// Pull and task loaders, swappable so tests run without a subprocess.
     vf_pull: fn(&Path, &str) -> Pulled,
     vf_tasks_fetch: fn(&Path, &str, bool) -> vf::VfTasks,
+    /// Whether an exact `id`, `version` is installed; swappable for tests.
+    vf_installed: fn(&str, &str) -> bool,
     /// The task-view state of whichever source is not showing.
     other_view: ViewState,
 }
@@ -304,6 +308,7 @@ impl App {
             vf_gen: 0,
             vf_pull: vf::pull_and_anatomy,
             vf_tasks_fetch: vf::fetch_tasks,
+            vf_installed: vf::is_installed,
             other_view: ViewState {
                 detail_tab: Some(DetailTab::Anatomy),
                 ..ViewState::default()
@@ -796,9 +801,10 @@ impl App {
         }
     }
 
-    /// Whose files the files tab and the browser show, as a cache key and a
-    /// directory: the selected Harbor task, or the open verifiers environment
-    /// (the same listing whichever row is selected).
+    /// Whose files the files tab and the browser show, as a name and a
+    /// directory (the caches are keyed by the directory): the selected Harbor
+    /// task, or the open verifiers environment (the same listing whichever row
+    /// is selected).
     pub fn files_owner(&self) -> Option<(String, PathBuf)> {
         if self.source == Source::Verifiers {
             let env = self.vf_env.as_ref().filter(|e| e.loading != Some("pulling"))?;
@@ -810,14 +816,18 @@ impl App {
 
     /// Contents of the file selected in the browser, cached per task+file.
     pub fn browsed_file(&mut self) -> Option<(String, String)> {
-        let (task_name, dir) = self.files_owner()?;
+        let (_, dir) = self.files_owner()?;
         let sel = self.file_sel;
         let rel = self.files_for_selected()?.listing.get(sel)?.0.clone();
-        let key = format!("{task_name}\u{0}{rel}");
+        let key = format!("{}\u{0}{rel}", dir.display());
+        let verifiers = self.source == Source::Verifiers;
         let content = self
             .file_content_cache
             .entry(key)
-            .or_insert_with(|| data::read_task_file(&dir, &rel))
+            .or_insert_with(|| {
+                let text = data::read_task_file(&dir, &rel);
+                if verifiers { vf::clean(&text) } else { text }
+            })
             .clone();
         Some((rel, content))
     }
@@ -840,11 +850,11 @@ impl App {
 
     /// Files behind the tests/solution/env tabs, loaded once per task.
     pub fn files_for_selected(&mut self) -> Option<&TaskFiles> {
-        let (name, dir) = self.files_owner()?;
+        let (_, dir) = self.files_owner()?;
         let verifiers = self.source == Source::Verifiers;
         Some(
             self.files_cache
-                .entry(name)
+                .entry(dir.display().to_string())
                 .or_insert_with(|| data::load_task_files(&dir, verifiers)),
         )
     }
@@ -1285,8 +1295,8 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(env) = self.hub.environments.get(self.hub_sel) {
-                    let id = env.id.clone();
-                    self.open_vf_env(id);
+                    let (id, version) = (env.id.clone(), env.version.clone());
+                    self.open_vf_env(id, &version);
                 }
             }
             _ => {}
@@ -1310,21 +1320,24 @@ impl App {
         }
     }
 
-    /// Pull the environment (if it is not already) and read its anatomy on a
-    /// thread; `receive_vf` fills it in. Nothing of the last one survives.
-    fn open_vf_env(&mut self, id: String) {
+    /// Pull the environment at the hub's version (if it is not already) and
+    /// read its anatomy on a thread; `receive_vf` fills it in. Nothing of the
+    /// last one survives.
+    fn open_vf_env(&mut self, id: String, version: &str) {
         let Some(py) = self.tbrun_py.clone() else {
             return self.set_status("tbrun.py not found - verifiers browsing needs it");
         };
+        let wanted = if version.is_empty() { id.clone() } else { format!("{id}@{version}") };
         self.overlay = Overlay::None;
-        self.set_status(format!("pulling {id} ..."));
+        self.set_status(format!("pulling {wanted} ..."));
         self.vf_env = Some(VfEnv {
-            id: id.clone(),
+            id,
             anatomy: vf::Anatomy::default(),
             src: PathBuf::new(),
             readme: String::new(),
             tasks: vf::VfTasks::default(),
             loading: Some("pulling"),
+            ran: vec![vf::shown(&vf::anatomy_args(&wanted))],
         });
         self.task_sel = 0;
         self.filter.clear();
@@ -1336,7 +1349,7 @@ impl App {
         self.file_scroll = 0;
         self.focus = Focus::List;
         let pull = self.vf_pull;
-        self.spawn_vf(move || VfLoad::Opened(pull(&py, &id)));
+        self.spawn_vf(move || VfLoad::Opened(pull(&py, &wanted)));
     }
 
     fn spawn_vf(&mut self, work: impl FnOnce() -> VfLoad + Send + 'static) {
@@ -1357,7 +1370,8 @@ impl App {
         env.loading = None;
         match load {
             VfLoad::Opened(Ok((src, anatomy))) => {
-                env.readme = std::fs::read_to_string(src.join("README.md")).unwrap_or_default();
+                env.readme =
+                    vf::clean(&std::fs::read_to_string(src.join("README.md")).unwrap_or_default());
                 env.src = src;
                 env.anatomy = anatomy;
                 let msg = format!("opened {}@{}", env.id, env.anatomy.version);
@@ -1440,7 +1454,7 @@ impl App {
         if !env.anatomy.generation_v1 {
             return self.set_status("old API: tasks are read-only for now");
         }
-        if vf::is_installed(&env.id, &env.anatomy.version) {
+        if (self.vf_installed)(&env.id, &env.anatomy.version) {
             self.fetch_vf_tasks(false);
         } else {
             self.overlay = Overlay::Consent;
@@ -1464,6 +1478,10 @@ impl App {
         if let Some(env) = self.vf_env.as_mut() {
             env.loading = Some(what);
             env.tasks = vf::VfTasks::default();
+            let cmd = vf::shown(&vf::tasks_args(&slug, consent));
+            if !env.ran.contains(&cmd) {
+                env.ran.push(cmd);
+            }
         }
         self.task_sel = 0;
         self.set_status(format!("{what}: {slug} ..."));
@@ -1839,17 +1857,47 @@ mod tests {
         a.vf_pull = fake_pull;
         a.on_key(key('j'));
         a.on_key(code(KeyCode::Enter));
-        let id = hub_fixture().environments[1].id.clone();
+        let row = &hub_fixture().environments[1];
+        let id = row.id.clone();
         assert_eq!(a.vf_env.as_ref().map(|e| e.id.clone()), Some(id.clone()));
         assert_eq!(a.vf_env.as_ref().and_then(|e| e.loading), Some("pulling"));
         assert_eq!(a.overlay, Overlay::None);
-        assert_eq!(a.status, format!("pulling {id} ..."));
+        assert_eq!(a.status, format!("pulling {id}@{} ...", row.version));
         settle_vf(&mut a);
         let env = a.vf_env.as_ref().unwrap();
         assert_eq!(env.anatomy.rows.len(), 9);
         assert_eq!(env.src, testdata("v1env"));
         assert_eq!(a.detail_tab, DetailTab::Anatomy);
         assert_eq!(a.vf_rows()[0], VfRow::Env);
+    }
+
+    /// Fails with the id it was asked to pull, so a test can read it back.
+    fn echo_pull(_: &Path, id: &str) -> Result<(PathBuf, vf::Anatomy), String> {
+        Err(format!("asked for {id}"))
+    }
+
+    #[test]
+    fn enter_opens_the_version_the_hub_row_shows() {
+        let mut a = hub_app();
+        a.tbrun_py = Some(PathBuf::from("/fake/tbrun.py"));
+        a.vf_pull = echo_pull;
+        a.on_key(key('j'));
+        a.on_key(code(KeyCode::Enter));
+        let ran = a.vf_env.as_ref().unwrap().ran.clone();
+        assert_eq!(ran, ["tbrun vf anatomy zapier/AutomationBench@1.0.7 --json"]);
+        settle_vf(&mut a);
+        assert_eq!(a.status, "asked for zapier/AutomationBench@1.0.7");
+    }
+
+    #[test]
+    fn a_hub_row_without_a_version_opens_the_bare_id() {
+        let mut a = hub_app();
+        a.tbrun_py = Some(PathBuf::from("/fake/tbrun.py"));
+        a.vf_pull = echo_pull;
+        a.hub.environments[0].version = String::new();
+        a.on_key(code(KeyCode::Enter));
+        settle_vf(&mut a);
+        assert_eq!(a.status, "asked for hud/hud-text-2048");
     }
 
     #[test]
@@ -1961,8 +2009,53 @@ mod tests {
             readme: String::new(),
             tasks: if with_tasks { fixture_tasks() } else { vf::VfTasks::default() },
             loading: None,
+            ran: Vec::new(),
         });
+        a.vf_installed = never_installed;
         a
+    }
+
+    fn never_installed(_: &str, _: &str) -> bool {
+        false
+    }
+
+    fn only_installed_env(id: &str, version: &str) -> bool {
+        id == "seyon/installed-env" && version == "0.2.0"
+    }
+
+    #[test]
+    fn the_files_caches_follow_the_source_dir_not_the_id() {
+        let mut a = env_app(true, false);
+        a.source = Source::Verifiers;
+        let first = a.files_for_selected().unwrap().listing.clone();
+        assert!(first.iter().any(|(rel, _)| rel == "mini_env/taskset.py"));
+        let (_, before) = a.browsed_file().unwrap();
+        a.vf_env.as_mut().unwrap().src = testdata("legacyenv");
+        let second = a.files_for_selected().unwrap().listing.clone();
+        assert!(second.iter().any(|(rel, _)| rel == "legacy_env.py"), "{second:?}");
+        assert!(!second.iter().any(|(rel, _)| rel == "mini_env/taskset.py"));
+        a.file_sel = second.iter().position(|(rel, _)| rel == "pyproject.toml").unwrap();
+        let (_, after) = a.browsed_file().unwrap();
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn verifiers_readme_and_file_text_lose_escape_sequences() {
+        let dir = std::env::temp_dir().join(format!("tbtui-vf-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("README.md"), "# T\u{1b}]0;pwned\u{7}itle\n").unwrap();
+        std::fs::write(dir.join("a.py"), "x = 1\u{1b}[2J\n\ty = 2\n").unwrap();
+        let mut a = env_app(true, false);
+        a.source = Source::Verifiers;
+        a.vf_env.as_mut().unwrap().loading = Some("pulling");
+        let gen = a.vf_gen;
+        a.receive_vf(gen, VfLoad::Opened(Ok((dir.clone(), fixture_anatomy()))));
+        assert_eq!(a.vf_env.as_ref().unwrap().readme, "# T]0;pwneditle\n");
+        let listing = a.files_for_selected().unwrap().listing.clone();
+        a.file_sel = listing.iter().position(|(rel, _)| rel == "a.py").unwrap();
+        let (_, content) = a.browsed_file().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(content, "x = 1[2J\n\ty = 2\n");
     }
 
     #[test]
@@ -2059,14 +2152,8 @@ mod tests {
 
     #[test]
     fn i_on_an_installed_environment_skips_consent() {
-        // The version-exact marker, under a test cache root. The id is one no
-        // other test uses, so the other tests' answers do not depend on it.
-        let root = std::env::temp_dir().join(format!("tbtui-vf-cache-{}", std::process::id()));
-        let venv = root.join("envs").join("seyon__installed-env@0.2.0").join("venv");
-        std::fs::create_dir_all(&venv).unwrap();
-        std::fs::write(venv.join(".installed"), "").unwrap();
-        std::env::set_var("BENCHTOP_VF_CACHE", &root);
         let mut a = env_app(true, false);
+        a.vf_installed = only_installed_env;
         a.vf_env.as_mut().unwrap().id = "seyon/installed-env".into();
         a.on_key(key('i'));
         assert_eq!(a.overlay, Overlay::None);
@@ -2074,11 +2161,13 @@ mod tests {
         let env = a.vf_env.as_ref().unwrap();
         assert_eq!(env.tasks.tasks[0].summary, "seyon/installed-env@0.2.0 consent=false");
         assert_eq!(env.loading, None);
+        assert_eq!(env.ran, ["tbrun vf tasks seyon/installed-env@0.2.0 --json"]);
     }
 
     #[test]
     fn a_hub_row_flagged_installed_without_this_versions_marker_still_asks() {
         let mut a = env_app(true, false);
+        a.vf_installed = only_installed_env;
         a.hub.environments[0].id = "seyon/mini-env".into();
         a.hub.environments[0].installed = true;
         a.on_key(key('i'));
@@ -2097,6 +2186,7 @@ mod tests {
         settle_vf(&mut a);
         let env = a.vf_env.as_ref().unwrap();
         assert_eq!(env.tasks.tasks[0].summary, "seyon/mini-env@0.2.0 consent=true");
+        assert_eq!(env.ran, ["tbrun vf tasks seyon/mini-env@0.2.0 --json -y"]);
         assert_eq!(a.vf_rows().len(), 4, "the environment and three tasks");
     }
 
@@ -2168,7 +2258,7 @@ mod tests {
         a.on_key(key('d'));
         a.on_key(code(KeyCode::Enter));
         settle_vf(&mut a);
-        assert_eq!(a.status, "x/broken: pull failed");
+        assert_eq!(a.status, "x/broken@0.1.0: pull failed");
         assert_eq!(a.overlay, Overlay::Hub);
         assert!(a.vf_env.is_none());
     }

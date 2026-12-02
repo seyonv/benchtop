@@ -78,12 +78,18 @@ pub struct HubQuery {
 
 pub const SORTS: [&str; 4] = ["stars", "updated_at", "created_at", "name"];
 
+/// Text with every control character but newline and tab removed, so hub,
+/// environment and task text cannot drive the terminal.
+pub fn clean(s: &str) -> String {
+    s.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t').collect()
+}
+
 fn str_of(v: &Value, key: &str) -> String {
-    v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+    clean(v.get(key).and_then(Value::as_str).unwrap_or(""))
 }
 
 fn opt_str(v: &Value, key: &str) -> Option<String> {
-    v.get(key).and_then(Value::as_str).map(str::to_string)
+    v.get(key).and_then(Value::as_str).map(clean)
 }
 
 fn num_of(v: &Value, key: &str) -> usize {
@@ -93,7 +99,7 @@ fn num_of(v: &Value, key: &str) -> usize {
 fn str_list(v: &Value, key: &str) -> Vec<String> {
     v.get(key)
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+        .map(|a| a.iter().filter_map(|s| s.as_str().map(clean)).collect())
         .unwrap_or_default()
 }
 
@@ -186,6 +192,7 @@ pub fn parse_tasks(json: &str) -> Result<VfTasks, String> {
                     data_pretty: t
                         .get("data")
                         .and_then(|d| serde_json::to_string_pretty(d).ok())
+                        .map(|d| clean(&d))
                         .unwrap_or_default(),
                 })
                 .collect()
@@ -226,7 +233,11 @@ pub fn hub_args(q: &HubQuery, page: usize) -> Vec<String> {
     args
 }
 
-fn tasks_args(id: &str, consent: bool) -> Vec<String> {
+pub fn anatomy_args(id: &str) -> Vec<String> {
+    vec!["anatomy".to_string(), id.to_string(), "--json".to_string()]
+}
+
+pub fn tasks_args(id: &str, consent: bool) -> Vec<String> {
     let mut args = vec!["tasks".to_string(), id.to_string(), "--json".to_string()];
     if consent {
         args.push("-y".to_string());
@@ -250,7 +261,7 @@ fn run_vf(tbrun_py: &Path, args: &[String]) -> Result<String, String> {
             .map(str::trim)
             .find(|l| !l.is_empty() && !l.starts_with("$ "))
             .unwrap_or("no output from tbrun vf");
-        return Err(line.to_string());
+        return Err(clean(line));
     }
     Ok(stdout)
 }
@@ -263,8 +274,7 @@ pub fn fetch_hub(tbrun_py: &Path, q: &HubQuery, page: usize) -> HubPage {
 }
 
 pub fn pull_and_anatomy(tbrun_py: &Path, id: &str) -> Result<(PathBuf, Anatomy), String> {
-    let args = vec!["anatomy".to_string(), id.to_string(), "--json".to_string()];
-    let anatomy = parse_anatomy(&run_vf(tbrun_py, &args)?)?;
+    let anatomy = parse_anatomy(&run_vf(tbrun_py, &anatomy_args(id))?)?;
     let base = id.split('@').next().unwrap_or(id);
     let dir = src_dir(base, &anatomy.version)
         .ok_or_else(|| format!("{id}: not a valid environment id or version"))?;
@@ -322,6 +332,13 @@ pub fn is_installed(id: &str, version: &str) -> bool {
     is_installed_in(&cache_root(), id, version)
 }
 
+/// How a `tbrun vf` call is shown on the command tab: the same args it ran
+/// with, as a person would type them.
+pub fn shown(args: &[String]) -> String {
+    let words: Vec<String> = args.iter().map(|a| shell_word(a)).collect();
+    format!("tbrun vf {}", words.join(" "))
+}
+
 fn shell_word(s: &str) -> String {
     let plain = !s.is_empty()
         && s.chars()
@@ -338,14 +355,15 @@ pub fn commands_for(
     _version: &str,
     generation_v1: bool,
     task_key: Option<&str>,
+    ran: &[String],
 ) -> Vec<(String, String)> {
     let name = shell_word(id.split_once('/').map_or(id, |(_, n)| n));
     let id = shell_word(id);
     let mut out = vec![
         ("details and install commands".to_string(), format!("prime env info {id}")),
         ("download the source".to_string(), format!("prime env pull {id}")),
-        ("what benchtop ran".to_string(), format!("tbrun vf anatomy {id}")),
     ];
+    out.extend(ran.iter().map(|c| ("what benchtop ran".to_string(), c.clone())));
     if generation_v1 {
         out.push((
             "check the config without running".to_string(),
@@ -456,14 +474,61 @@ mod tests {
 
     #[test]
     fn commands_for_legacy_and_v1() {
-        let legacy = commands_for("a/b", "1.0", false, None);
+        let ran = [shown(&anatomy_args("a/b@1.0"))];
+        let legacy = commands_for("a/b", "1.0", false, None, &ran);
         assert_eq!(legacy.len(), 3);
+        assert_eq!(legacy[2].1, "tbrun vf anatomy a/b@1.0 --json");
         assert!(legacy.iter().all(|(_, c)| !c.contains("vf-run")));
-        let v1 = commands_for("a/b", "1.0", true, Some("k1"));
+        let v1 = commands_for("a/b", "1.0", true, Some("k1"), &ran);
         assert_eq!(v1.len(), 5);
         assert_eq!(v1[3].1, "vf-run b --dry-run");
         assert_eq!(v1[4].1, "vf-run b --select.keys k1 -m MODEL");
-        assert_eq!(commands_for("a/b", "1.0", true, None).len(), 4);
+        assert_eq!(commands_for("a/b", "1.0", true, None, &ran).len(), 4);
+    }
+
+    #[test]
+    fn every_command_the_ui_ran_is_listed_from_its_argv() {
+        let ran = [
+            shown(&anatomy_args("a/b@1.0")),
+            shown(&tasks_args("a/b@1.0", true)),
+        ];
+        assert_eq!(ran[1], "tbrun vf tasks a/b@1.0 --json -y");
+        let cmds = commands_for("a/b", "1.0", true, None, &ran);
+        let listed: Vec<&str> = cmds
+            .iter()
+            .filter(|(what, _)| what == "what benchtop ran")
+            .map(|(_, c)| c.as_str())
+            .collect();
+        assert_eq!(listed, ["tbrun vf anatomy a/b@1.0 --json", "tbrun vf tasks a/b@1.0 --json -y"]);
+    }
+
+    #[test]
+    fn clean_drops_escape_and_control_characters_but_keeps_newlines_and_tabs() {
+        assert_eq!(clean("a\u{1b}]0;x\u{7}b\u{9b}2J\tc\nd\re\u{7f}"), "a]0;xb2J\tc\nde");
+        let hub = parse_hub(
+            r#"{"environments":[{"id":"a/b\u001b[2J","description":"x\u001b]52;c;Zm9v\u0007y",
+                "version":"1\u009b","tags":["t\u001b"]}],"error":"e\u001b[31m"}"#,
+        )
+        .unwrap();
+        let e = &hub.environments[0];
+        for s in [&e.id, &e.description, &e.version, &e.tags[0], hub.error.as_ref().unwrap()] {
+            assert!(!s.chars().any(char::is_control), "{s:?}");
+        }
+        let t = parse_tasks(
+            r#"{"tasks":[{"idx":0,"key":"k","summary":"s\u001b]0;t\u0007","prompt":"p\u001b[2J\n\tq",
+                "system_prompt":"\u009b","data":{"\u009bk":"\u009bv"}}]}"#,
+        )
+        .unwrap();
+        let task = &t.tasks[0];
+        assert_eq!(task.prompt, "p[2J\n\tq");
+        assert_eq!(task.summary, "s]0;t");
+        assert_eq!(task.system_prompt.as_deref(), Some(""));
+        assert!(!task.data_pretty.contains('\u{9b}'), "{:?}", task.data_pretty);
+        let a = parse_anatomy(
+            r#"{"version":"1","rows":[{"kind":"reward","name":"r\u001b]8;;x\u001b\\","file":"f.py","line":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(a.rows[0].name, "r]8;;x\\");
     }
 
     #[test]
@@ -513,9 +578,9 @@ mod tests {
 
     #[test]
     fn commands_quote_unsafe_values() {
-        let v1 = commands_for("a/b", "1", true, Some("my key"));
+        let v1 = commands_for("a/b", "1", true, Some("my key"), &["ran".to_string()]);
         assert_eq!(v1[4].1, "vf-run b --select.keys 'my key' -m MODEL");
-        let q = commands_for("a/b", "1", true, Some("it's"));
+        let q = commands_for("a/b", "1", true, Some("it's"), &["ran".to_string()]);
         assert!(q[4].1.contains("'it'\\''s'"));
     }
 

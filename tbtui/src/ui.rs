@@ -139,7 +139,7 @@ fn draw_files(f: &mut Frame, app: &mut App) {
         .iter()
         .map(|(rel, size)| {
             ListItem::new(Line::from(vec![
-                Span::styled(rel.clone(), Style::new().fg(SKYBLUE)),
+                Span::styled(vf::clean(rel), Style::new().fg(SKYBLUE)),
                 Span::styled(
                     format!("  {}", data::human_size(*size)),
                     Style::new().fg(DIM),
@@ -447,7 +447,7 @@ fn draw_files_tab(f: &mut Frame, app: &mut App, area: Rect, block: Block<'static
         .iter()
         .map(|(rel, _)| {
             ListItem::new(Line::from(Span::styled(
-                format!(" {}", truncate_left(rel, name_w as usize - 3)),
+                format!(" {}", truncate_left(&vf::clean(rel), name_w as usize - 3)),
                 Style::new().fg(SKYBLUE),
             )))
         })
@@ -1311,7 +1311,8 @@ fn command_text(app: &App, wrap_w: usize) -> Text<'static> {
     let Some(env) = &app.vf_env else { return Text::default() };
     let key = app.selected_vf_task().map(|t| t.key.as_str());
     let mut lines = vec![Line::default()];
-    let cmds = vf::commands_for(&env.id, &env.anatomy.version, env.anatomy.generation_v1, key);
+    let cmds =
+        vf::commands_for(&env.id, &env.anatomy.version, env.anatomy.generation_v1, key, &env.ran);
     for (what, cmd) in cmds {
         lines.push(Line::from(Span::styled(format!("  {what}"), Style::new().fg(DIM))));
         let chars: Vec<char> = format!("$ {cmd}").chars().collect();
@@ -1756,6 +1757,7 @@ mod tests {
                 vf::VfTasks::default()
             },
             loading: None,
+            ran: vec!["tbrun vf anatomy seyon/mini-env@0.2.0 --json".into()],
         });
         app
     }
@@ -1811,6 +1813,22 @@ mod tests {
         assert!(screen.contains("download the source"), "{screen}");
         assert!(screen.contains("$ prime env pull seyon/mini-env"), "{screen}");
         assert!(screen.contains("$ vf-run mini-env --select.keys k0 -m MODEL"), "{screen}");
+        assert!(screen.contains("$ tbrun vf anatomy seyon/mini-env@0.2.0 --json"), "{screen}");
+    }
+
+    #[test]
+    fn a_hostile_file_name_is_shown_without_its_escape_sequence() {
+        let mut app = env_app(false);
+        app.source = crate::app::Source::Verifiers;
+        app.detail_tab = DetailTab::Files;
+        let dir = std::env::temp_dir().join(format!("tbtui-ui-vf-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("evil\u{1b}]0;x\u{7}.py"), "").unwrap();
+        app.vf_env.as_mut().unwrap().src = dir.clone();
+        let screen = render(&mut app, 140, 40);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(screen.contains("evil]0;x.py"), "{screen}");
+        assert!(!screen.contains('\u{1b}'));
     }
 
     #[test]
