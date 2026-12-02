@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -342,8 +344,175 @@ def cmd_pull(args: argparse.Namespace) -> int:
     return 0
 
 
+MAX_SCAN_BYTES = 1_000_000
+_KIND_ORDER = ["taskset", "task", "data", "config", "env", "harness", "entry",
+               "reward", "metric", "stop", "tools", "validate", "load"]
+_BASE_KINDS = {"Taskset": "taskset", "Task": "task", "TaskData": "data",
+               "TasksetConfig": "config", "TaskConfig": "config",
+               "Harness": "harness", "Env": "env", "SingleAgentEnv": "env"}
+
+
+def _last(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Subscript):
+        return _last(node.value)
+    if isinstance(node, ast.Call):
+        return _last(node.func)
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Name):
+        return node.id
+    return None
+
+
+def _number(node: ast.AST | None) -> float | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) \
+            and not isinstance(node.value, bool):
+        return float(node.value)
+    return None
+
+
+def _scan_files(src: Path):
+    for root, dirs, files in os.walk(src, followlinks=False):
+        dirs[:] = sorted(d for d in dirs
+                         if not d.startswith(".") and not os.path.islink(os.path.join(root, d)))
+        for name in sorted(files):
+            if not name.endswith(".py") or name.startswith("."):
+                continue
+            path = Path(root) / name
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_size <= MAX_SCAN_BYTES:
+                yield path
+
+
+def _file_rows(tree: ast.AST, rel: str) -> tuple[list[dict], list[str]]:
+    rows: list[dict] = []
+
+    def add(kind, name, line, detail=""):
+        rows.append({"kind": kind, "name": name, "detail": detail,
+                     "file": rel, "line": line})
+
+    funcs = {n.name: n for n in ast.walk(tree)
+             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            bases = [_last(b) for b in node.bases]
+            kind = next((_BASE_KINDS[b] for b in bases if b in _BASE_KINDS), None)
+            if not kind:
+                continue
+            add(kind, node.name, node.lineno)
+            for fn in node.body:
+                if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if kind == "task":
+                    for dec in fn.decorator_list:
+                        dname = _last(dec)
+                        if dname == "reward":
+                            weight = 1.0
+                            if isinstance(dec, ast.Call):
+                                kw = next((k for k in dec.keywords if k.arg == "weight"), None)
+                                if kw is not None:
+                                    weight = _number(kw.value)
+                            add("reward", fn.name, dec.lineno,
+                                f"weight {weight}" if weight is not None else "weight ?")
+                        elif dname in ("metric", "stop"):
+                            add(dname, fn.name, dec.lineno)
+                    if fn.name == "toolsets":
+                        add("tools", "toolsets()", fn.lineno)
+                    if fn.name == "validate":
+                        add("validate", "validate()", fn.lineno)
+                if kind == "taskset" and fn.name == "load":
+                    add("load", "load()", fn.lineno)
+        elif isinstance(node, ast.Call) and _last(node.func) == "Rubric":
+            kws = {k.arg: k.value for k in node.keywords}
+            names = kws.get("funcs")
+            if not (isinstance(names, ast.List) and all(isinstance(e, ast.Name) for e in names.elts)):
+                continue
+            weights = kws.get("weights")
+            nums = [_number(e) for e in weights.elts] if isinstance(weights, ast.List) else []
+            if len(nums) != len(names.elts) or None in nums:
+                nums = [1.0] * len(names.elts)
+            for elt, weight in zip(names.elts, nums):
+                fn = funcs.get(elt.id)
+                add("reward", elt.id, fn.lineno if fn else node.lineno, f"weight {weight}")
+    for node in getattr(tree, "body", []):
+        if isinstance(node, ast.FunctionDef) and node.name == "load_environment":
+            add("entry", "load_environment()", node.lineno)
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Return) and isinstance(sub.value, ast.Call):
+                    callee = _last(sub.value.func)
+                    if callee:
+                        add("env", callee, sub.lineno)
+    exports: list[str] = []
+    for node in getattr(tree, "body", []):
+        if isinstance(node, ast.Assign) and isinstance(node.value, (ast.List, ast.Tuple)) \
+                and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
+            exports += [e.value for e in node.value.elts
+                        if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    return rows, exports
+
+
+def anatomy(src: Path) -> dict:
+    meta = project_meta(src)
+    rows: list[dict] = []
+    exports: list[str] = []
+    skipped: list[str] = []
+    for path in _scan_files(src):
+        rel = path.relative_to(src).as_posix()
+        try:
+            tree = ast.parse(path.read_bytes())
+        except (SyntaxError, ValueError, OSError):
+            skipped.append(rel)
+            continue
+        file_rows, file_exports = _file_rows(tree, rel)
+        rows += file_rows
+        exports += file_exports
+    rows.sort(key=lambda r: (_KIND_ORDER.index(r["kind"]), r["file"], r["line"]))
+    return {"id_hint": meta["name"], "version": meta["version"],
+            "generation": generation(meta), "verifiers_req": meta["verifiers_req"],
+            "exports": exports, "rows": rows, "skipped": skipped}
+
+
+def write_anatomy(env_dir: Path) -> dict:
+    result = anatomy(env_dir / "src")
+    (env_dir / "anatomy.json").write_text(json.dumps(result, indent=2))
+    return result
+
+
+def format_anatomy(result: dict) -> str:
+    lines = [f"{result['id_hint']} {result['version']}  {result['generation']}"
+             f" ({result['verifiers_req']})"]
+    cells = [(r["kind"], r["name"] + (f" ({r['detail']})" if r["detail"] else ""),
+              f"{r['file']}:{r['line']}") for r in result["rows"]]
+    kw = max((len(c[0]) for c in cells), default=0)
+    nw = max((len(c[1]) for c in cells), default=0)
+    lines += [f"{k:<{kw}}  {n:<{nw}}  {loc}" for k, n, loc in cells]
+    if result["skipped"]:
+        lines.append("skipped: " + ", ".join(result["skipped"]))
+    return "\n".join(lines)
+
+
 def cmd_anatomy(args: argparse.Namespace) -> int:
-    return _not_implemented(args)
+    try:
+        env = parse_env_id(args.env or "")
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    path = find_env_dir(env)
+    if path is None:
+        problem = tool_check(("prime",))
+        if problem:
+            print(problem, file=sys.stderr)
+            return 1
+        path, error = pull(env)
+        if error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+    result = write_anatomy(path)
+    print(json.dumps(result, indent=2) if args.json else format_anatomy(result))
+    return 0
 
 
 def cmd_install(args: argparse.Namespace) -> int:
@@ -373,6 +542,8 @@ def build_parser() -> argparse.ArgumentParser:
             ("tasks", cmd_tasks, "list an environment's tasks")):
         p = sub.add_parser(name, help=help_)
         p.add_argument("env", nargs="?", help="owner/name[@version]")
+        if name == "anatomy":
+            p.add_argument("--json", action="store_true")
         p.set_defaults(func=func)
     return parser
 

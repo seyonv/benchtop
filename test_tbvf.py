@@ -326,9 +326,140 @@ class TestPull(unittest.TestCase):
         self.assertIn("not an environment id", err.getvalue())
 
 
+class TestAnatomy(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.src = self.tmp / "src"
+        shutil.copytree(V1ENV, self.src)
+
+    @staticmethod
+    def triples(result):
+        return [(r["kind"], r["name"], r["detail"]) for r in result["rows"]]
+
+    def test_v1_rows_in_order_with_real_lines(self):
+        result = tbvf.anatomy(self.src)
+        self.assertEqual(self.triples(result), [
+            ("taskset", "MiniTaskset", ""), ("task", "MiniTask", ""),
+            ("data", "MiniData", ""), ("config", "MiniConfig", ""),
+            ("reward", "correct", "weight 0.75"), ("reward", "polite", "weight 1.0"),
+            ("metric", "length", ""), ("tools", "toolsets()", ""),
+            ("load", "load()", "")])
+        self.assertEqual(result["generation"], "v1")
+        self.assertEqual(result["id_hint"], tbvf.project_meta(self.src)["name"])
+        self.assertEqual(result["version"], tbvf.project_meta(self.src)["version"])
+        self.assertEqual(result["skipped"], [])
+        for row in result["rows"]:
+            self.assertEqual(row["file"], "mini_env/taskset.py")
+            lines = (self.src / row["file"]).read_text().splitlines()
+            line = lines[row["line"] - 1]
+            if row["kind"] in ("reward", "metric"):
+                self.assertIn("@vf." + row["kind"], line)
+                self.assertIn(row["name"], lines[row["line"]])
+            else:
+                self.assertIn(row["name"].rstrip("()"), line)
+
+    def test_legacy_rows(self):
+        result = tbvf.anatomy(LEGACYENV)
+        self.assertEqual(set(self.triples(result)), {
+            ("entry", "load_environment()", ""), ("env", "SingleTurnEnv", ""),
+            ("reward", "exact", "weight 1.0"), ("reward", "brevity", "weight 0.2")})
+        self.assertEqual(result["generation"], "legacy")
+        reward = next(r for r in result["rows"] if r["name"] == "exact")
+        self.assertEqual(reward["line"], 3)
+
+    def test_broken_file_is_skipped_not_fatal(self):
+        (self.src / "broken.py").write_text("def (\n")
+        result = tbvf.anatomy(self.src)
+        self.assertEqual(result["skipped"], ["broken.py"])
+        self.assertEqual(len(result["rows"]), 9)
+
+    def test_invalid_utf8_is_skipped(self):
+        (self.src / "bad.py").write_bytes(b"x = '\xff\xfe'\n")
+        result = tbvf.anatomy(self.src)
+        self.assertEqual(result["skipped"], ["bad.py"])
+        self.assertEqual(len(result["rows"]), 9)
+
+    def test_empty_directory(self):
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        result = tbvf.anatomy(empty)
+        self.assertEqual(result["rows"], [])
+        self.assertEqual(result["generation"], "legacy")
+
+    def test_hidden_directories_not_scanned(self):
+        venv = self.src / ".venv" / "lib"
+        venv.mkdir(parents=True)
+        (venv / "x.py").write_text("class Evil(Taskset): pass\n")
+        result = tbvf.anatomy(self.src)
+        self.assertEqual(len(result["rows"]), 9)
+        self.assertNotIn("Evil", [r["name"] for r in result["rows"]])
+
+    def test_symlinks_are_neither_scanned_nor_listed(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "secret.py").write_text("class Leak(Taskset): pass\n")
+        (self.src / "link.py").symlink_to(outside / "secret.py")
+        (self.src / "linkdir").symlink_to(outside, target_is_directory=True)
+        (self.src / "badlink.py").symlink_to(outside / "missing.py")
+        result = tbvf.anatomy(self.src)
+        self.assertEqual(len(result["rows"]), 9)
+        self.assertEqual(result["skipped"], [])
+        self.assertNotIn("Leak", json.dumps(result))
+
+    def test_exports_and_reward_weight_forms(self):
+        (self.src / "extra.py").write_text(
+            "__all__ = ['A', 'B']\n"
+            "class T(vf.Task):\n"
+            "    @vf.reward(weight=w)\n"
+            "    def r1(self): pass\n"
+            "    @vf.stop\n"
+            "    def s(self): pass\n"
+            "    def validate(self): pass\n")
+        result = tbvf.anatomy(self.src)
+        self.assertEqual(sorted(result["exports"]), ["A", "B", "MiniTaskset"])
+        triples = self.triples(result)
+        self.assertIn(("reward", "r1", "weight ?"), triples)
+        self.assertIn(("stop", "s", ""), triples)
+        self.assertIn(("validate", "validate()", ""), triples)
+
+    def test_write_anatomy_saves_json(self):
+        env = self.tmp / "env"
+        env.mkdir()
+        shutil.copytree(V1ENV, env / "src")
+        result = tbvf.write_anatomy(env)
+        self.assertEqual(json.loads((env / "anatomy.json").read_text()), result)
+
+    def test_handler_uses_cached_env_and_prints_json(self):
+        cache = self.tmp / "cache"
+        target = cache / "envs" / "o__mini@0.2.0"
+        target.mkdir(parents=True)
+        shutil.copytree(V1ENV, target / "src")
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"BENCHTOP_VF_CACHE": str(cache)}), \
+                mock.patch.object(tbvf, "pull", side_effect=AssertionError("no pull")), \
+                contextlib.redirect_stdout(out):
+            code = tbvf.main(["anatomy", "o/mini", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(json.loads(out.getvalue())["rows"]), 9)
+        self.assertTrue((target / "anatomy.json").exists())
+
+    def test_handler_text_output(self):
+        cache = self.tmp / "cache"
+        target = cache / "envs" / "o__mini@0.2.0"
+        target.mkdir(parents=True)
+        shutil.copytree(V1ENV, target / "src")
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"BENCHTOP_VF_CACHE": str(cache)}), \
+                contextlib.redirect_stdout(out):
+            code = tbvf.main(["anatomy", "o/mini"])
+        self.assertEqual(code, 0)
+        self.assertRegex(out.getvalue(), r"reward\s+correct \(weight 0\.75\)\s+mini_env/taskset\.py:\d+")
+
+
 class TestMain(unittest.TestCase):
     def test_subcommands_are_stubs_returning_2(self):
-        for sub in ("anatomy", "install", "tasks"):
+        for sub in ("install", "tasks"):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 code = tbvf.main([sub, "a/b"])
