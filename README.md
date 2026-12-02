@@ -117,8 +117,9 @@ decoded report alongside:
 
 `tbrun start --source verifiers` (or `s` in the UI to switch source) browses the
 Prime Intellect environments hub, shows how an environment is built, and lists
-its tasks. Everything the UI does is a `tbrun vf` command whose exact external
-commands are shown as they run.
+its tasks. Everything the UI does is a `tbrun vf` command, and the command tab
+lists each one it ran. Run on its own, a `tbrun vf` command prints every external
+command (`prime`, `uv`) as it runs it.
 
 The one extra requirement is `uv tool install prime`. Browsing needs no Prime
 account: nothing here logs in or calls a model.
@@ -143,7 +144,8 @@ Keys on the verifiers side:
 | `i` | list the tasks (asks before installing) |
 | `s` | switch source back to Harbor |
 | `?` | help |
-| `esc` `q` | close the hub / quit |
+| `esc` | close the hub |
+| `q` `esc` | quit (outside the hub) |
 
 Listing tasks installs the environment into its own folder under `~/.cache/benchtop/vf/` and runs its code; benchtop asks first, once per version. Pass `-y` to `vf install` or `vf tasks` to skip the question.
 
